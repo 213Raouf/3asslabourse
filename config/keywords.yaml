@@ -1,0 +1,64 @@
+# Filtre gratuit de premier niveau (titre + résumé RSS), insensible à la casse et aux accents.
+
+triggers:
+  # anglais
+  - contract
+  - awarded
+  - award
+  - purchase order
+  - acquisition
+  - acquire
+  - takeover
+  - merger
+  - arrangement agreement
+  - definitive agreement
+  - letter of intent
+  - buyout
+  - tender offer
+  - offer to acquire
+  - to be acquired
+  - strategic review
+  - strategic alternatives
+  - approval
+  - approved
+  - clearance
+  - record
+  - halt
+  - selected
+  # français
+  - contrat
+  - commande
+  - octroi
+  - fusion
+  - entente definitive
+  - lettre d'intention
+  - offre publique
+  - examen strategique
+  - approbation
+  - homologation
+  - record
+
+# Signaux de dilution : n'activent pas l'alerte, mais pénalisent le score.
+dilution:
+  - bought deal
+  - private placement
+  - public offering
+  - prospectus offering
+  - flow-through
+  - at-the-market
+  - placement prive
+  - prise ferme
+  - appel public a l'epargne
+
+# Bruit connu (spam des cabinets d'avocats, rappels d'actions collectives, etc.)
+exclude:
+  - class action
+  - securities fraud
+  - investors who lost
+  - shareholder rights law firm
+  - law firm
+  - lawsuit
+  - investigation on behalf of
+  - reminds investors
+  - deadline alert
+  - recours collectif

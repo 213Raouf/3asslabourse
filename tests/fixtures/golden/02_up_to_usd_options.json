@@ -1,0 +1,16 @@
+{
+  "source": "globenewswire_public",
+  "published": "2026-06-10T13:30:00Z",
+  "title": "Northfield Robotics Awarded US$45 Million Contract",
+  "body": "TORONTO, June 10, 2026 (GLOBE NEWSWIRE) -- Northfield Robotics Corp. (TSXV: NFR) (OTCQB: NFRBF) is pleased to announce it has been awarded a five-year contract valued at up to US$45 million, including options, by a major North American utility. Revenue in fiscal 2025 was $12.3 million.",
+  "expected": {
+    "ticker": "NFR",
+    "exchange": "TSXV",
+    "event_type": "CONTRACT_WIN",
+    "monetary_value": 45000000,
+    "currency": "USD",
+    "duration_months": 60,
+    "firmness": "FRAMEWORK_OR_UP_TO",
+    "dilution_flag": false
+  }
+}

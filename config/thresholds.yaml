@@ -1,0 +1,63 @@
+# Tous les seuils du moteur quantitatif. Ils seront recalibrés en Phase 5 avec `catalyst replay`.
+
+materiality:
+  # Rampes logarithmiques [bas, haut] : sous « bas » = 0, au-dessus de « haut » = 1.
+  revenue_ratio_ramp: [0.05, 0.50]      # valeur annualisée / revenus TTM
+  mcap_ratio_ramp: [0.05, 0.50]         # valeur totale / capitalisation
+  earnings_impact_ramp: [0.005, 0.05]   # (valeur annualisée × marge sectorielle) / capitalisation
+  weights: {revenue: 0.5, earnings: 0.3, mcap: 0.2}
+  firmness_factor:
+    DEFINITIVE: 1.0
+    FRAMEWORK_OR_UP_TO: 0.5
+    UNKNOWN: 0.6
+    LOI_MOU: 0.4
+    PREFERRED_BIDDER: 0.4
+    RUMOR: 0.2
+  duration_unknown_penalty: 0.8
+  dilution_penalty: 0.4
+  # M&A (société cible) : prime offerte vs cours pré-annonce, rampe linéaire.
+  premium_ramp: [0.05, 0.40]
+  # Événements sans modèle monétaire : score a priori (plafonné au niveau B).
+  event_priors:
+    REGULATORY_APPROVAL: 0.45
+    STRATEGIC_REVIEW: 0.35
+    MERGER: 0.35
+    ACQUISITION: 0.20
+    EARNINGS: 0.15
+    OTHER: 0.10
+    FINANCING: 0.0
+    CONTRACT_WIN: 0.25
+    TAKEOVER_TARGET: 0.40
+
+priced_in:
+  fresh_max_atr: 0.5          # mouvement depuis la publication < 0,5 ATR => FRESH
+  priced_in_min_atr: 2.0      # > 2 ATR => PRICED_IN
+  priced_in_fraction: 0.8     # M&A : 80 % de la prime déjà captée => PRICED_IN
+  min_merger_spread: 0.03     # M&A : écart restant vs prix d'offre < 3 % => PRICED_IN
+  market_disagrees_atr: -1.0  # baisse > 1 ATR après une bonne nouvelle => drapeau
+
+rvol:
+  high: 3.0
+  min_minutes_since_open: 5
+  min_history_sessions: 3
+
+liquidity:
+  min_adv_usd:
+    TSX: 250000
+    TSXV: 50000
+    CSE: 50000
+    CBOE_CA: 100000
+    NASDAQ: 500000
+    NYSE: 500000
+    NYSE_AMERICAN: 250000
+    OTC: 100000
+  max_position_pct_adv: 0.01
+  penny_price: 0.10
+
+risk:
+  atr_period: 14
+  stop_atr_multiple: 1.5
+
+tiers:
+  a_min_materiality: 0.60
+  b_min_materiality: 0.35

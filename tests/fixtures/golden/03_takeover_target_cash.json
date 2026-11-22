@@ -1,0 +1,16 @@
+{
+  "source": "newsfile",
+  "published": "2026-06-10T12:00:00Z",
+  "title": "Pinecrest Mining Enters into Definitive Agreement to be Acquired by Larger Co for C$2.10 per Share",
+  "body": "VANCOUVER, British Columbia--(Newsfile Corp. - June 10, 2026) - Pinecrest Mining Ltd. (TSXV: PCM) announces it has entered into a definitive arrangement agreement pursuant to which Larger Co (NYSE: LGC) will acquire all of the issued and outstanding common shares of Pinecrest for C$2.10 per share in cash, representing an aggregate equity value of approximately C$185 million. The termination fee is $5 million.",
+  "expected": {
+    "ticker": "PCM",
+    "exchange": "TSXV",
+    "event_type": "TAKEOVER_TARGET",
+    "monetary_value": 185000000,
+    "currency": "CAD",
+    "firmness": "DEFINITIVE",
+    "offer_price_per_share": 2.1,
+    "dilution_flag": false
+  }
+}

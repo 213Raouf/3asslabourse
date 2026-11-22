@@ -1,0 +1,16 @@
+{
+  "source": "cnw_fr",
+  "published": "2026-06-10T14:00:00Z",
+  "title": "Acier Boréal obtient un contrat de 602 M$",
+  "body": "MONTRÉAL, le 10 juin 2026 /CNW/ - Acier Boréal inc. (« Boréal » ou la « Société ») (TSX : ABX) (OTCQX : ABXFF) annonce qu'elle s'est vu octroyer un contrat ferme d'une valeur de 602 millions de dollars sur une période de trois ans pour la fourniture et l'installation des charpentes d'acier d'un complexe industriel. Le chiffre d'affaires de l'exercice 2025 s'élevait à 310 M$. Les travaux débuteront au troisième trimestre.",
+  "expected": {
+    "ticker": "ABX",
+    "exchange": "TSX",
+    "event_type": "CONTRACT_WIN",
+    "monetary_value": 602000000,
+    "currency": "CAD",
+    "duration_months": 36,
+    "firmness": "DEFINITIVE",
+    "dilution_flag": false
+  }
+}

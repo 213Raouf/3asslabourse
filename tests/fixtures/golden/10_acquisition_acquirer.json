@@ -1,0 +1,14 @@
+{
+  "source": "globenewswire_public",
+  "published": "2026-06-10T12:45:00Z",
+  "title": "Maple Leaf Digital to Acquire Northern Data Labs for $12 Million",
+  "body": "TORONTO, June 10, 2026 (GLOBE NEWSWIRE) -- Maple Leaf Digital Corp. (CSE: MLD) is pleased to announce that it has entered into a definitive agreement to acquire Northern Data Labs Inc. for total consideration of $12 million, payable in cash and common shares of the Company.",
+  "expected": {
+    "ticker": "MLD",
+    "exchange": "CSE",
+    "event_type": "ACQUISITION",
+    "monetary_value": 12000000,
+    "currency": "CAD",
+    "firmness": "DEFINITIVE"
+  }
+}

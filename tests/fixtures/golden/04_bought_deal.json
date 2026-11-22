@@ -1,0 +1,14 @@
+{
+  "source": "cnw_en",
+  "published": "2026-06-10T21:05:00Z",
+  "title": "Helio Bio Announces $15 Million Bought Deal Private Placement",
+  "body": "CALGARY, AB, June 10, 2026 /CNW/ - Helio Bio Inc. (TSX: HBIO) announced a bought deal private placement of 10,000,000 units at a price of $1.50 per unit for gross proceeds of $15,000,000. Each unit consists of one common share and one share purchase warrant.",
+  "expected": {
+    "ticker": "HBIO",
+    "exchange": "TSX",
+    "event_type": "FINANCING",
+    "monetary_value": 15000000,
+    "currency": "CAD",
+    "dilution_flag": true
+  }
+}

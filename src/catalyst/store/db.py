@@ -1,0 +1,392 @@
+"""Journal SQLite : TOUT est enregistré (mode « shadow »), y compris ce qui n'est pas alerté.
+
+C'est la matière première de la calibration : sans historique, impossible d'ajuster les seuils.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable
+
+from catalyst.models import Catalyst, MarketFeatures, NewsItem, ScoreResult
+from catalyst.timeutil import iso
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS news (
+    id            INTEGER PRIMARY KEY,
+    source        TEXT NOT NULL,
+    source_tier   TEXT,
+    external_id   TEXT,
+    url           TEXT,
+    title         TEXT NOT NULL,
+    summary       TEXT,
+    body          TEXT,
+    title_hash    TEXT NOT NULL,
+    t_published   TEXT,
+    t_seen        TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    duplicate_of  INTEGER REFERENCES news(id),
+    keyword_hits  TEXT,
+    error         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_news_hash ON news(title_hash);
+CREATE INDEX IF NOT EXISTS idx_news_seen ON news(t_seen);
+CREATE INDEX IF NOT EXISTS idx_news_ext ON news(source, external_id);
+CREATE INDEX IF NOT EXISTS idx_news_url ON news(url);
+
+CREATE TABLE IF NOT EXISTS catalysts (
+    id             INTEGER PRIMARY KEY,
+    news_id        INTEGER NOT NULL REFERENCES news(id),
+    symbol         TEXT,
+    exchange       TEXT,
+    event_type     TEXT,
+    value_usd      REAL,
+    firmness       TEXT,
+    extractor      TEXT,
+    rejected       INTEGER NOT NULL DEFAULT 0,
+    reject_reason  TEXT,
+    data           TEXT NOT NULL,
+    raw            TEXT,
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_catalysts_news ON catalysts(news_id);
+
+CREATE TABLE IF NOT EXISTS snapshots (
+    id           INTEGER PRIMARY KEY,
+    catalyst_id  INTEGER NOT NULL REFERENCES catalysts(id),
+    symbol       TEXT NOT NULL,
+    provider     TEXT,
+    computed_at  TEXT NOT NULL,
+    data         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scores (
+    id           INTEGER PRIMARY KEY,
+    catalyst_id  INTEGER NOT NULL REFERENCES catalysts(id),
+    snapshot_id  INTEGER REFERENCES snapshots(id),
+    tier         TEXT NOT NULL,
+    materiality  REAL,
+    total        REAL,
+    priced_in    TEXT,
+    origin       TEXT NOT NULL DEFAULT 'live',
+    data         TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scores_tier ON scores(tier);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id               INTEGER PRIMARY KEY,
+    score_id         INTEGER REFERENCES scores(id),
+    news_id          INTEGER REFERENCES news(id),
+    kind             TEXT NOT NULL DEFAULT 'catalyst',
+    tier             TEXT,
+    channel          TEXT NOT NULL,
+    t_alert          TEXT NOT NULL,
+    latency_seconds  REAL,
+    delivered        INTEGER NOT NULL DEFAULT 0,
+    error            TEXT,
+    payload          TEXT
+);
+
+CREATE TABLE IF NOT EXISTS outcomes (
+    id            INTEGER PRIMARY KEY,
+    score_id      INTEGER NOT NULL REFERENCES scores(id),
+    symbol        TEXT NOT NULL,
+    horizon       TEXT NOT NULL,
+    entry_time    TEXT NOT NULL,
+    entry_price   REAL,
+    ref_price     REAL,
+    due_at        TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'PENDING',
+    measured_at   TEXT,
+    price         REAL,
+    ret_entry     REAL,
+    ret_ref       REAL,
+    mfe           REAL,
+    mae           REAL,
+    note          TEXT,
+    UNIQUE(score_id, horizon)
+);
+CREATE INDEX IF NOT EXISTS idx_outcomes_status ON outcomes(status, due_at);
+
+CREATE TABLE IF NOT EXISTS halts (
+    symbol      TEXT NOT NULL,
+    market      TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    at          TEXT NOT NULL,
+    source      TEXT,
+    reason      TEXT,
+    PRIMARY KEY (symbol, market)
+);
+"""
+
+
+class Database:
+    def __init__(self, path: str | Path):
+        self.path = str(path)
+        if self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(self.path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        if self.path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode = WAL")
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # ------------------------------------------------------------------ utils
+    def _insert(self, sql: str, params: Iterable[Any]) -> int:
+        cur = self.conn.execute(sql, tuple(params))
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def query(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
+        return list(self.conn.execute(sql, tuple(params)))
+
+    # ------------------------------------------------------------------- news
+    def news_seen(self, source: str, external_id: str | None, url: str | None) -> bool:
+        if external_id:
+            row = self.conn.execute(
+                "SELECT 1 FROM news WHERE source = ? AND external_id = ? LIMIT 1", (source, external_id)
+            ).fetchone()
+            if row:
+                return True
+        if url:
+            row = self.conn.execute("SELECT 1 FROM news WHERE source = ? AND url = ? LIMIT 1", (source, url)).fetchone()
+            if row:
+                return True
+        return False
+
+    def find_news_by_hash(self, title_hash: str, since: datetime) -> int | None:
+        row = self.conn.execute(
+            "SELECT id FROM news WHERE title_hash = ? AND t_seen >= ? AND status != 'DUPLICATE' "
+            "ORDER BY id LIMIT 1",
+            (title_hash, iso(since)),
+        ).fetchone()
+        return int(row["id"]) if row else None
+
+    def find_news_by_url(self, url: str, since: datetime) -> int | None:
+        row = self.conn.execute(
+            "SELECT id FROM news WHERE url = ? AND t_seen >= ? AND status != 'DUPLICATE' ORDER BY id LIMIT 1",
+            (url, iso(since)),
+        ).fetchone()
+        return int(row["id"]) if row else None
+
+    def recent_titles(self, since: datetime, limit: int = 5000) -> list[tuple[int, str]]:
+        rows = self.conn.execute(
+            "SELECT id, title FROM news WHERE t_seen >= ? AND status != 'DUPLICATE' ORDER BY id DESC LIMIT ?",
+            (iso(since), limit),
+        ).fetchall()
+        return [(int(r["id"]), r["title"]) for r in rows]
+
+    def insert_news(
+        self,
+        item: NewsItem,
+        title_hash: str,
+        status: str,
+        keyword_hits: list[str] | None = None,
+        duplicate_of: int | None = None,
+    ) -> int:
+        return self._insert(
+            "INSERT INTO news (source, source_tier, external_id, url, title, summary, body, title_hash, "
+            "t_published, t_seen, status, duplicate_of, keyword_hits) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                item.source,
+                item.source_tier.value,
+                item.external_id,
+                item.url,
+                item.title,
+                item.summary,
+                item.body,
+                title_hash,
+                iso(item.t_published),
+                iso(item.t_seen),
+                status,
+                duplicate_of,
+                json.dumps(keyword_hits or [], ensure_ascii=False),
+            ),
+        )
+
+    def update_news(self, news_id: int, **fields: Any) -> None:
+        if not fields:
+            return
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        self.conn.execute(f"UPDATE news SET {cols} WHERE id = ?", (*fields.values(), news_id))
+        self.conn.commit()
+
+    def get_news(self, news_id: int) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM news WHERE id = ?", (news_id,)).fetchone()
+
+    # -------------------------------------------------------------- catalysts
+    def insert_catalyst(self, news_id: int, catalyst: Catalyst, raw: dict | None, created_at: datetime) -> int:
+        listing = catalyst.listing
+        return self._insert(
+            "INSERT INTO catalysts (news_id, symbol, exchange, event_type, value_usd, firmness, extractor, "
+            "rejected, reject_reason, data, raw, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                news_id,
+                listing.yahoo_symbol if listing else None,
+                listing.exchange if listing else None,
+                catalyst.event_type.value,
+                catalyst.value_usd,
+                catalyst.firmness.value,
+                catalyst.extractor,
+                int(catalyst.rejected),
+                catalyst.reject_reason,
+                catalyst.model_dump_json(),
+                json.dumps(raw, ensure_ascii=False, default=str) if raw else None,
+                iso(created_at),
+            ),
+        )
+
+    def update_catalyst(self, catalyst_id: int, catalyst: Catalyst) -> None:
+        self.conn.execute(
+            "UPDATE catalysts SET value_usd = ?, rejected = ?, reject_reason = ?, data = ? WHERE id = ?",
+            (
+                catalyst.value_usd,
+                int(catalyst.rejected),
+                catalyst.reject_reason,
+                catalyst.model_dump_json(),
+                catalyst_id,
+            ),
+        )
+        self.conn.commit()
+
+    def insert_snapshot(self, catalyst_id: int, features: MarketFeatures) -> int:
+        return self._insert(
+            "INSERT INTO snapshots (catalyst_id, symbol, provider, computed_at, data) VALUES (?,?,?,?,?)",
+            (catalyst_id, features.symbol, features.provider, iso(features.computed_at), features.model_dump_json()),
+        )
+
+    def insert_score(
+        self,
+        catalyst_id: int,
+        snapshot_id: int | None,
+        score: ScoreResult,
+        created_at: datetime,
+        origin: str = "live",
+    ) -> int:
+        return self._insert(
+            "INSERT INTO scores (catalyst_id, snapshot_id, tier, materiality, total, priced_in, origin, data, "
+            "created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                catalyst_id,
+                snapshot_id,
+                score.tier.value,
+                score.materiality,
+                score.total,
+                score.priced_in.value,
+                origin,
+                score.model_dump_json(),
+                iso(created_at),
+            ),
+        )
+
+    # ----------------------------------------------------------------- alerts
+    def insert_alert(
+        self,
+        *,
+        score_id: int | None,
+        news_id: int | None,
+        kind: str,
+        tier: str | None,
+        channel: str,
+        t_alert: datetime,
+        latency_seconds: float | None,
+        delivered: bool,
+        error: str | None,
+        payload: dict | None,
+    ) -> int:
+        return self._insert(
+            "INSERT INTO alerts (score_id, news_id, kind, tier, channel, t_alert, latency_seconds, delivered, "
+            "error, payload) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                score_id,
+                news_id,
+                kind,
+                tier,
+                channel,
+                iso(t_alert),
+                latency_seconds,
+                int(delivered),
+                error,
+                json.dumps(payload, ensure_ascii=False) if payload else None,
+            ),
+        )
+
+    # --------------------------------------------------------------- outcomes
+    def insert_outcome_targets(
+        self,
+        score_id: int,
+        symbol: str,
+        entry_time: datetime,
+        entry_price: float | None,
+        ref_price: float | None,
+        targets: list[tuple[str, datetime]],
+    ) -> None:
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO outcomes (score_id, symbol, horizon, entry_time, entry_price, ref_price, due_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            [(score_id, symbol, h, iso(entry_time), entry_price, ref_price, iso(due)) for h, due in targets],
+        )
+        self.conn.commit()
+
+    def pending_outcomes(self, now: datetime) -> list[sqlite3.Row]:
+        return self.query(
+            "SELECT * FROM outcomes WHERE status = 'PENDING' AND due_at <= ? ORDER BY symbol, due_at", (iso(now),)
+        )
+
+    def update_outcome(self, outcome_id: int, **fields: Any) -> None:
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        self.conn.execute(f"UPDATE outcomes SET {cols} WHERE id = ?", (*fields.values(), outcome_id))
+        self.conn.commit()
+
+    # ------------------------------------------------------------------ halts
+    def upsert_halt(
+        self, symbol: str, market: str, status: str, at: datetime, source: str, reason: str | None = None
+    ) -> None:
+        self.conn.execute(
+            "INSERT INTO halts (symbol, market, status, at, source, reason) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(symbol, market) DO UPDATE SET status = excluded.status, at = excluded.at, "
+            "source = excluded.source, reason = excluded.reason",
+            (symbol.upper(), market, status, iso(at), source, reason),
+        )
+        self.conn.commit()
+
+    def get_halt(self, symbol: str, market: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM halts WHERE symbol = ? AND market = ?", (symbol.upper(), market)
+        ).fetchone()
+
+    # ---------------------------------------------------------- rapport/replay
+    def scored_events(self, since: datetime | None = None, origin: str = "live") -> list[sqlite3.Row]:
+        sql = (
+            "SELECT s.id AS score_id, s.tier, s.materiality, s.total, s.priced_in, s.data AS score_data, "
+            "s.created_at AS scored_at, s.snapshot_id, c.id AS catalyst_id, c.data AS catalyst_data, "
+            "c.symbol, c.event_type, n.id AS news_id, n.source, n.title, n.url, n.t_published, n.t_seen, "
+            "sn.data AS snapshot_data "
+            "FROM scores s JOIN catalysts c ON c.id = s.catalyst_id JOIN news n ON n.id = c.news_id "
+            "LEFT JOIN snapshots sn ON sn.id = s.snapshot_id WHERE s.origin = ?"
+        )
+        params: list[Any] = [origin]
+        if since:
+            sql += " AND s.created_at >= ?"
+            params.append(iso(since))
+        return self.query(sql + " ORDER BY s.id", params)
+
+    def outcomes_for(self, score_ids: list[int]) -> dict[int, dict[str, sqlite3.Row]]:
+        result: dict[int, dict[str, sqlite3.Row]] = {}
+        if not score_ids:
+            return result
+        for chunk_start in range(0, len(score_ids), 500):
+            chunk = score_ids[chunk_start : chunk_start + 500]
+            marks = ",".join("?" * len(chunk))
+            for row in self.query(f"SELECT * FROM outcomes WHERE score_id IN ({marks})", chunk):
+                result.setdefault(int(row["score_id"]), {})[row["horizon"]] = row
+        return result

@@ -1,0 +1,13 @@
+{
+  "source": "globenewswire_public",
+  "published": "2026-06-10T11:00:00Z",
+  "title": "Lumen Therapeutics Receives FDA Approval for LMX-201",
+  "body": "BOSTON, June 10, 2026 (GLOBE NEWSWIRE) -- Lumen Therapeutics, Inc. (NASDAQ: LUMX) announced today that the U.S. Food and Drug Administration has approved LMX-201 for the treatment of moderate to severe plaque psoriasis in adults.",
+  "expected": {
+    "ticker": "LUMX",
+    "exchange": "NASDAQ",
+    "event_type": "REGULATORY_APPROVAL",
+    "monetary_value": null,
+    "dilution_flag": false
+  }
+}

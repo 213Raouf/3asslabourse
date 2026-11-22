@@ -1,0 +1,40 @@
+# Flux d'information officiels (aucun scraping authentifié).
+# ⚠ Les URL ci-dessous sont à VÉRIFIER depuis ta machine (`catalyst check-feeds`) :
+#   les fils de presse changent parfois leurs chemins RSS.
+
+poll_interval_seconds: 45
+request_timeout_seconds: 15
+user_agent: "catalyst-radar/0.1 (prototype de recherche)"
+
+feeds:
+  # Cision Canada (CNW) — principal fil pour TSX / TSXV. Les avis de halt CIRO y passent aussi.
+  - name: cnw_en
+    url: https://www.newswire.ca/rss/news-releases-list.rss
+    enabled: true
+    tier: OFFICIAL_WIRE
+  - name: cnw_fr
+    url: https://www.newswire.ca/fr/rss/news-releases-list.rss
+    enabled: true
+    tier: OFFICIAL_WIRE
+  # GlobeNewswire — sociétés cotées (US + Canada)
+  - name: globenewswire_public
+    url: https://www.globenewswire.com/RssFeed/orgclass/1/feedTitle/GlobeNewswire%20-%20News%20about%20Public%20Companies
+    enabled: true
+    tier: OFFICIAL_WIRE
+  # PR Newswire — US
+  - name: prnewswire
+    url: https://www.prnewswire.com/rss/news-releases-list.rss
+    enabled: true
+    tier: OFFICIAL_WIRE
+  # À ajouter quand l'URL RSS est confirmée : Newsfile Corp (très utilisé par les juniors TSXV/CSE),
+  # Business Wire, Accesswire.
+  - name: newsfile
+    url: ""
+    enabled: false
+    tier: OFFICIAL_WIRE
+
+halts:
+  # Liste officielle des halts US (Nasdaq Trader). Absence de la liste => NOT_HALTED pour les titres NASDAQ seulement.
+  nasdaq_rss: https://www.nasdaqtrader.com/rss.aspx?feed=tradehalts
+  enabled: true
+  # Canada : les avis « CIRO Trading Halt - XXX » / « Trade Resumption - XXX » sont captés via le fil CNW.

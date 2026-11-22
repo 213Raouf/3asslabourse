@@ -1,0 +1,16 @@
+{
+  "source": "prnewswire",
+  "published": "2026-06-10T12:30:00Z",
+  "title": "Vireo Systems Signs Non-Binding Letter of Intent for $120 Million Supply Agreement",
+  "body": "SAN JOSE, Calif., June 10, 2026 /PRNewswire/ -- Vireo Systems, Inc. (NASDAQ: VIRO) today announced that it has signed a non-binding letter of intent with a Fortune 500 manufacturer for a supply agreement valued at approximately $120 million over four years. A definitive agreement is expected to be negotiated in the coming months.",
+  "expected": {
+    "ticker": "VIRO",
+    "exchange": "NASDAQ",
+    "event_type": "CONTRACT_WIN",
+    "monetary_value": 120000000,
+    "currency": "USD",
+    "duration_months": 48,
+    "firmness": "LOI_MOU",
+    "dilution_flag": false
+  }
+}

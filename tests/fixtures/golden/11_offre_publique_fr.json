@@ -1,0 +1,15 @@
+{
+  "source": "cnw_fr",
+  "published": "2026-06-10T11:30:00Z",
+  "title": "Les Aliments Nordiques conclut une entente définitive en vue d'être acquise par Groupe Exemple pour 14,50 $ par action",
+  "body": "MONTRÉAL, le 10 juin 2026 /CNW/ - Les Aliments Nordiques inc. (TSX : ANQ) annonce la conclusion d'une convention d'arrangement définitive aux termes de laquelle Groupe Exemple acquerra la totalité des actions en circulation pour 14,50 $ par action en espèces, ce qui représente une valeur des capitaux propres d'environ 420 millions de dollars et une prime de 38 % par rapport au cours de clôture.",
+  "expected": {
+    "ticker": "ANQ",
+    "exchange": "TSX",
+    "event_type": "TAKEOVER_TARGET",
+    "monetary_value": 420000000,
+    "currency": "CAD",
+    "firmness": "DEFINITIVE",
+    "offer_price_per_share": 14.5
+  }
+}

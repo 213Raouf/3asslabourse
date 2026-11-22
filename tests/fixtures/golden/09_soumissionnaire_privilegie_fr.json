@@ -1,0 +1,15 @@
+{
+  "source": "cnw_fr",
+  "published": "2026-06-10T13:15:00Z",
+  "title": "Constructions Laurentides retenue comme soumissionnaire privilégié pour un projet de 85 millions de dollars",
+  "body": "QUÉBEC, le 10 juin 2026 /CNW/ - Constructions Laurentides inc. (TSXV : CLR) annonce avoir été retenue comme soumissionnaire privilégié pour la construction d'un centre de traitement des eaux d'une valeur de 85 millions de dollars. La signature du contrat est prévue d'ici la fin de l'été.",
+  "expected": {
+    "ticker": "CLR",
+    "exchange": "TSXV",
+    "event_type": "CONTRACT_WIN",
+    "monetary_value": 85000000,
+    "currency": "CAD",
+    "duration_months": null,
+    "firmness": "PREFERRED_BIDDER"
+  }
+}

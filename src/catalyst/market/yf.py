@@ -1,0 +1,126 @@
+"""Fournisseur yfinance (gratuit, non officiel).
+
+Limites connues, affichées dans les alertes via les drapeaux de qualité :
+- cotations canadiennes probablement retardées (~15 min) ;
+- barres 1 minute disponibles seulement sur ~7 jours ;
+- revenus et capitalisation parfois absents pour les petites capitalisations.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from datetime import datetime
+
+from catalyst.config import MarketConfig
+from catalyst.models import MarketData
+from catalyst.timeutil import UTC, utcnow
+
+log = logging.getLogger(__name__)
+
+
+def _num(value) -> float | None:  # noqa: ANN001
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(f) or math.isinf(f) else f
+
+
+def frame_to_rows(df) -> list[tuple[datetime, float, float, float, float, float]]:  # noqa: ANN001
+    rows = []
+    if df is None or getattr(df, "empty", True):
+        return rows
+    for ts, row in df.iterrows():
+        o, h, l, c, v = (_num(row.get(k)) for k in ("Open", "High", "Low", "Close", "Volume"))  # noqa: E741
+        if None in (o, h, l, c):
+            continue
+        t = ts.to_pydatetime()
+        t = t.replace(tzinfo=UTC) if t.tzinfo is None else t.astimezone(UTC)
+        rows.append((t, o, h, l, c, v or 0.0))
+    return rows
+
+
+class YFinanceProvider:
+    name = "yfinance"
+
+    def __init__(self, market_cfg: MarketConfig, daily_period: str = "1y", intraday_period: str = "5d"):
+        self.cfg = market_cfg
+        self.daily_period = daily_period
+        self.intraday_period = intraday_period
+
+    def fetch(self, symbol: str) -> MarketData:
+        import yfinance as yf
+
+        md = MarketData(
+            symbol=symbol, provider=self.name, fetched_at=utcnow(), delay_minutes=self.cfg.delay_for(symbol)
+        )
+        ticker = yf.Ticker(symbol)
+        try:
+            md.daily = frame_to_rows(
+                ticker.history(period=self.daily_period, interval="1d", auto_adjust=False, actions=False)
+            )
+        except Exception as exc:  # yfinance lève des exceptions très variées
+            md.errors.append(f"daily: {exc!r}")
+        try:
+            md.intraday = frame_to_rows(
+                ticker.history(
+                    period=self.intraday_period, interval="1m", auto_adjust=False, actions=False, prepost=False
+                )
+            )
+        except Exception as exc:
+            md.errors.append(f"intraday: {exc!r}")
+
+        try:
+            fast = ticker.fast_info
+        except Exception as exc:
+            fast = None
+            md.errors.append(f"fast_info: {exc!r}")
+
+        def fast_get(key: str):  # noqa: ANN202 — chaque champ peut échouer séparément (appel réseau)
+            if fast is None:
+                return None
+            try:
+                return fast.get(key)
+            except Exception as exc:
+                md.errors.append(f"fast_info[{key}]: {exc!r}")
+                return None
+
+        md.last_price = _num(fast_get("lastPrice"))
+        md.prev_close = _num(fast_get("previousClose"))
+        md.market_cap = _num(fast_get("marketCap"))
+        md.quote_currency = fast_get("currency")
+        md.shares_outstanding = _num(fast_get("shares"))
+        md.day_volume = _num(fast_get("lastVolume"))
+
+        try:
+            info = ticker.info or {}
+        except Exception as exc:
+            info = {}
+            md.errors.append(f"info: {exc!r}")
+        md.long_name = info.get("longName")
+        md.short_name = info.get("shortName")
+        md.sector = info.get("sector")
+        md.industry = info.get("industry")
+        md.revenue_ttm = _num(info.get("totalRevenue"))
+        md.financial_currency = info.get("financialCurrency")
+        md.quote_currency = md.quote_currency or info.get("currency")
+        md.market_cap = md.market_cap or _num(info.get("marketCap"))
+        md.last_price = md.last_price or _num(info.get("regularMarketPrice"))
+        md.prev_close = md.prev_close or _num(info.get("regularMarketPreviousClose"))
+        md.shares_outstanding = md.shares_outstanding or _num(info.get("sharesOutstanding"))
+        if (ts := info.get("regularMarketTime")) is not None:
+            try:
+                md.quote_time = datetime.fromtimestamp(int(ts), tz=UTC)
+            except (TypeError, ValueError, OSError):
+                pass
+
+        if md.intraday:
+            last_bar = md.intraday[-1]
+            md.quote_time = md.quote_time or last_bar[0]
+            md.last_price = md.last_price or last_bar[4]
+        elif md.daily and md.last_price is None:
+            md.last_price = md.daily[-1][4]
+        if md.errors:
+            log.info("yfinance %s : %s", symbol, "; ".join(md.errors))
+        return md

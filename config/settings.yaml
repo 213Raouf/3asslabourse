@@ -1,0 +1,49 @@
+database_path: data/catalyst.db
+
+extractor:
+  # rules     : 100 % déterministe, gratuit, hors-ligne (défaut)
+  # anthropic : rules + Claude (ANTHROPIC_API_KEY), croisé par le validateur
+  # ollama    : rules + modèle local (gratuit), croisé par le validateur
+  kind: rules
+  # Modèle léger demandé pour l'extraction de masse (~0,0005 $ par communiqué).
+  anthropic_model: claude-haiku-5-5
+  anthropic_effort: low
+  ollama_model: qwen2.5:7b-instruct
+  max_chars: 30000
+
+notifier:
+  kind: discord          # discord | console
+  min_tier: B            # A = seulement le meilleur ; B = aussi les signaux à données partielles
+  notify_halts: false    # true = message court à chaque avis de halt CIRO / Nasdaq
+
+market:
+  provider: yfinance
+  # Délai supposé des cotations par suffixe Yahoo (valeurs prudentes, à vérifier).
+  delay_minutes_by_suffix:
+    ".TO": 15
+    ".V": 15
+    ".CN": 15
+    ".NE": 15
+    "": 0
+
+fx:
+  # Repli si le taux en direct est indisponible (signalé FX_STATIC dans l'alerte). À tenir à jour.
+  static_to_usd:
+    USD: 1.0
+    CAD: 0.72
+    EUR: 1.08
+    GBP: 1.27
+    AUD: 0.65
+  cache_minutes: 60
+
+listing:
+  # Quand un communiqué cite plusieurs cotations (ex. « TSX: T, NYSE: TU »), laquelle suivre.
+  exchange_priority: [TSX, TSXV, NASDAQ, NYSE, NYSE_AMERICAN, CSE, CBOE_CA, OTC]
+
+outcomes:
+  horizons: ["15m", "60m", "eod", "1d", "5d"]
+  track_interval_minutes: 15
+
+paper:
+  # Risque maximal par position en paper trading (sert au calcul de la taille suggérée).
+  risk_budget_usd: 100

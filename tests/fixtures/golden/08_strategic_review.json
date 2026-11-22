@@ -1,0 +1,12 @@
+{
+  "source": "newsfile",
+  "published": "2026-06-10T20:30:00Z",
+  "title": "Granite Ridge Resources Announces Strategic Review Process",
+  "body": "VANCOUVER, British Columbia--(Newsfile Corp. - June 10, 2026) - Granite Ridge Resources Ltd. (TSXV: GRR) announces that its board of directors has initiated a formal strategic review process to identify, examine and consider a range of strategic alternatives, including a sale of the company.",
+  "expected": {
+    "ticker": "GRR",
+    "exchange": "TSXV",
+    "event_type": "STRATEGIC_REVIEW",
+    "monetary_value": null
+  }
+}

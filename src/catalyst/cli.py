@@ -1,0 +1,287 @@
+"""Point d'entrée en ligne de commande : `catalyst <commande>`."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import inspect
+import json
+import logging
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import httpx
+
+from catalyst.config import AppConfig, load_config
+from catalyst.store.db import Database
+from catalyst.timeutil import parse_iso, utcnow
+
+log = logging.getLogger("catalyst")
+
+
+def _http(cfg: AppConfig) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=cfg.sources.request_timeout_seconds,
+        headers={"User-Agent": cfg.sources.user_agent},
+    )
+
+
+def _provider(cfg: AppConfig, market_json: str | None = None):  # noqa: ANN202
+    if market_json:
+        from catalyst.market.static import StaticProvider
+
+        return StaticProvider.from_file(market_json)
+    from catalyst.market.yf import YFinanceProvider
+
+    return YFinanceProvider(cfg.settings.market)
+
+
+def _notifier(cfg: AppConfig, http: httpx.AsyncClient, dry_run: bool):  # noqa: ANN202
+    from catalyst.notify.discord import ConsoleNotifier, DiscordNotifier
+
+    if dry_run or cfg.settings.notifier.kind == "console":
+        return ConsoleNotifier()
+    if not cfg.discord_webhook_url:
+        log.warning("DISCORD_WEBHOOK_URL absent : alertes affichées dans la console")
+        return ConsoleNotifier()
+    return DiscordNotifier(cfg.discord_webhook_url, http)
+
+
+def _llm(cfg: AppConfig, disabled: bool):  # noqa: ANN202
+    if disabled:
+        return None
+    from catalyst.extract.llm import build_llm_extractor
+
+    ex = cfg.settings.extractor
+    return build_llm_extractor(
+        ex.kind,
+        anthropic_model=ex.anthropic_model,
+        anthropic_effort=ex.anthropic_effort,
+        ollama_model=ex.ollama_model,
+        ollama_base_url=cfg.ollama_base_url,
+    )
+
+
+def _build_pipeline(cfg: AppConfig, db: Database, http: httpx.AsyncClient, args: argparse.Namespace):  # noqa: ANN202
+    from catalyst.market.fx import FxRates
+    from catalyst.pipeline import Pipeline
+
+    offline = bool(getattr(args, "market_json", None))
+    return Pipeline(
+        cfg,
+        db,
+        provider=_provider(cfg, getattr(args, "market_json", None)),
+        fx=FxRates(cfg.settings.fx, live=not offline),
+        notifier=_notifier(cfg, http, getattr(args, "dry_run", False)),
+        http=http,
+        llm=_llm(cfg, getattr(args, "no_llm", False)),
+        fetch_bodies=not offline,
+    )
+
+
+def _since(value: str | None) -> datetime | None:
+    return parse_iso(value) if value else None
+
+
+# ----------------------------------------------------------------------------- commandes
+async def cmd_run(cfg: AppConfig, args: argparse.Namespace) -> int:
+    db = Database(args.db or cfg.settings.database_path)
+    async with _http(cfg) as http:
+        pipeline = _build_pipeline(cfg, db, http, args)
+        if args.once:
+            stats = await pipeline.poll_once()
+            print(json.dumps(stats, ensure_ascii=False))
+            return 0
+        log.info("démarrage : %d flux, poll toutes les %ds", len(cfg.sources.feeds), cfg.sources.poll_interval_seconds)
+        await pipeline.run_forever()
+    return 0
+
+
+async def cmd_check_feeds(cfg: AppConfig, args: argparse.Namespace) -> int:
+    from catalyst.ingest.rss import FeedPoller
+    from catalyst.market.halts import parse_nasdaq_halts
+
+    status = 0
+    async with _http(cfg) as http:
+        poller = FeedPoller(http)
+        for feed in cfg.sources.feeds:
+            if not feed.enabled or not feed.url:
+                print(f"- {feed.name:24s} désactivé")
+                continue
+            items = await poller.poll(feed)
+            err = poller.last_error.get(feed.name)
+            if err:
+                status = 1
+                print(f"✗ {feed.name:24s} ERREUR {err}")
+            else:
+                with_time = sum(1 for i in items if i.t_published)
+                print(f"✓ {feed.name:24s} {len(items):3d} éléments ({with_time} avec heure de publication)")
+                for item in items[:3]:
+                    print(f"      · {item.title[:100]}")
+        if cfg.sources.halts.enabled and cfg.sources.halts.nasdaq_rss:
+            try:
+                resp = await http.get(cfg.sources.halts.nasdaq_rss, follow_redirects=True)
+                resp.raise_for_status()
+                print(f"✓ {'nasdaq_halts':24s} {len(parse_nasdaq_halts(resp.content))} halts en cours")
+            except httpx.HTTPError as exc:
+                status = 1
+                print(f"✗ {'nasdaq_halts':24s} ERREUR {exc!r}")
+    return status
+
+
+def _read_release(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8")
+    if path.suffix == ".json":
+        return json.loads(text)
+    lines = [line for line in text.splitlines()]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    return {"title": lines[0].strip() if lines else path.stem, "body": "\n".join(lines[1:]).strip()}
+
+
+async def cmd_inject(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """Analyse un communiqué local (test de bout en bout sans attendre le flux)."""
+    from catalyst.models import NewsItem
+    from catalyst.textutil import title_hash
+
+    data = _read_release(Path(args.file))
+    now = utcnow()
+    published = parse_iso(args.published or data.get("published")) or now
+    news = NewsItem(
+        source=args.source or data.get("source", "manual"),
+        url=data.get("url"),
+        external_id=f"inject:{args.file}:{now.isoformat()}",
+        title=args.title or data["title"],
+        body=data.get("body", ""),
+        t_published=published,
+        t_seen=now,
+    )
+    db = Database(args.db or cfg.settings.database_path)
+    async with _http(cfg) as http:
+        pipeline = _build_pipeline(cfg, db, http, args)
+        news.db_id = db.insert_news(news, title_hash(news.title), "NEW", keyword_hits=pipeline.keywords.match(news.title).hits())
+        result = await pipeline.analyze(news)
+    print(f"\nRésultat : {result.status}" + (f" — niveau {result.score.tier.value}" if result.score else ""))
+    if result.catalyst and result.catalyst.rejected:
+        print(f"Rejeté : {result.catalyst.reject_reason}")
+    if result.score and not result.alerted:
+        print("Raisons : " + ("; ".join(result.score.reasons) or "—"))
+    return 0
+
+
+async def cmd_track(cfg: AppConfig, args: argparse.Namespace) -> int:
+    from catalyst.outcomes.tracker import OutcomeTracker
+
+    db = Database(args.db or cfg.settings.database_path)
+    done = await OutcomeTracker(db, _provider(cfg, args.market_json)).run_once()
+    print(f"résultats mesurés : {done}")
+    return 0
+
+
+def cmd_report(cfg: AppConfig, args: argparse.Namespace) -> int:
+    from catalyst.outcomes.report import build_report
+
+    db = Database(args.db or cfg.settings.database_path)
+    text = build_report(db, _since(args.since))
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"rapport écrit : {args.out}")
+    else:
+        print(text)
+    return 0
+
+
+def cmd_replay(cfg: AppConfig, args: argparse.Namespace) -> int:
+    from catalyst.backtest.replay import replay, replay_report
+
+    db = Database(args.db or cfg.settings.database_path)
+    rows = replay(db, cfg, _since(args.since), reextract=args.reextract)
+    print(replay_report(rows, horizon=args.horizon))
+    return 0
+
+
+async def cmd_eval_extract(cfg: AppConfig, args: argparse.Namespace) -> int:
+    from catalyst.extract.evaluate import evaluate, format_eval, load_golden
+
+    cases = load_golden(args.dir)
+    if not cases:
+        print(f"aucun fichier JSON dans {args.dir}")
+        return 1
+    llm = _llm(cfg, disabled=not args.llm)
+    result = await evaluate(cases, cfg.settings.listing.exchange_priority, llm)
+    print(f"{len(cases)} communiqués · extracteur : {'rules+' + llm.name if llm else 'rules'}\n")
+    print(format_eval(result))
+    return 0
+
+
+# ----------------------------------------------------------------------------- parseur
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="catalyst", description="Catalyst Radar — détection de catalyseurs (HITL)")
+    parser.add_argument("--config", default="config", help="dossier de configuration (défaut : config)")
+    parser.add_argument("--db", default=None, help="chemin de la base SQLite (défaut : settings.yaml)")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("run", help="surveille les flux en continu")
+    p.add_argument("--once", action="store_true", help="un seul cycle puis sortie")
+    p.add_argument("--dry-run", action="store_true", help="alertes dans la console au lieu de Discord")
+    p.add_argument("--no-llm", action="store_true", help="force l'extraction par règles seules")
+
+    sub.add_parser("check-feeds", help="vérifie que chaque flux RSS répond")
+
+    p = sub.add_parser("inject", help="analyse un communiqué local (.txt : 1re ligne = titre, ou .json)")
+    p.add_argument("file")
+    p.add_argument("--title")
+    p.add_argument("--published", help="heure de publication ISO 8601 (défaut : maintenant)")
+    p.add_argument("--source")
+    p.add_argument("--market-json", help="données de marché statiques (mode hors-ligne)")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-llm", action="store_true")
+
+    p = sub.add_parser("track", help="mesure les résultats arrivés à échéance")
+    p.add_argument("--market-json")
+
+    p = sub.add_parser("report", help="rapport de performance")
+    p.add_argument("--since", help="date ISO (ex. 2026-11-01)")
+    p.add_argument("--out", help="écrit le rapport dans un fichier Markdown")
+
+    p = sub.add_parser("replay", help="rejoue l'historique avec les seuils actuels")
+    p.add_argument("--since")
+    p.add_argument("--horizon", default="1d")
+    p.add_argument("--reextract", action="store_true", help="ré-extrait aussi les catalyseurs (règles seules)")
+
+    p = sub.add_parser("eval-extract", help="précision de l'extraction sur le golden set")
+    p.add_argument("--dir", default="tests/fixtures/golden")
+    p.add_argument("--llm", action="store_true", help="inclut l'extracteur LLM configuré")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s : %(message)s",
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    cfg = load_config(args.config)
+    handlers = {
+        "run": cmd_run,
+        "check-feeds": cmd_check_feeds,
+        "inject": cmd_inject,
+        "track": cmd_track,
+        "report": cmd_report,
+        "replay": cmd_replay,
+        "eval-extract": cmd_eval_extract,
+    }
+    handler = handlers[args.command]
+    try:
+        if inspect.iscoroutinefunction(handler):
+            return asyncio.run(handler(cfg, args))
+        return handler(cfg, args)
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
