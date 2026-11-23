@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from datetime import datetime
 
 from catalyst.config import MarketConfig
@@ -41,6 +42,23 @@ def frame_to_rows(df) -> list[tuple[datetime, float, float, float, float, float]
     return rows
 
 
+def _history_with_retry(ticker, attempts: int = 3, pause: float = 1.5, **kwargs):  # noqa: ANN001, ANN202
+    """yfinance renvoie parfois un DataFrame vide de façon transitoire (« possibly delisted ») : on réessaie."""
+    df = None
+    for i in range(attempts):
+        try:
+            df = ticker.history(**kwargs)
+        except Exception:
+            if i == attempts - 1:
+                raise
+            df = None
+        if df is not None and not getattr(df, "empty", True):
+            return df
+        if i < attempts - 1:
+            time.sleep(pause)
+    return df
+
+
 class YFinanceProvider:
     name = "yfinance"
 
@@ -58,14 +76,24 @@ class YFinanceProvider:
         ticker = yf.Ticker(symbol)
         try:
             md.daily = frame_to_rows(
-                ticker.history(period=self.daily_period, interval="1d", auto_adjust=False, actions=False)
+                _history_with_retry(
+                    ticker, period=self.daily_period, interval="1d", auto_adjust=False, actions=False
+                )
             )
         except Exception as exc:  # yfinance lève des exceptions très variées
             md.errors.append(f"daily: {exc!r}")
         try:
+            # Titres illiquides (juniors TSXV/CSE) : aucune barre 1 min sur 5 jours est normal. Si le cours
+            # journalier est là, un seul essai suffit (inutile de réessayer 3 fois pour rien).
             md.intraday = frame_to_rows(
-                ticker.history(
-                    period=self.intraday_period, interval="1m", auto_adjust=False, actions=False, prepost=False
+                _history_with_retry(
+                    ticker,
+                    attempts=1 if md.daily else 3,
+                    period=self.intraday_period,
+                    interval="1m",
+                    auto_adjust=False,
+                    actions=False,
+                    prepost=False,
                 )
             )
         except Exception as exc:

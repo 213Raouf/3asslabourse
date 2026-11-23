@@ -373,7 +373,8 @@ FIRMNESS_PATTERNS: dict[Firmness, re.Pattern[str]] = {
         r"including (?:all )?options|if all options are exercised|accord-cadre|offre a commandes)\b"
     ),
     Firmness.DEFINITIVE: re.compile(
-        r"\b(?:definitive (?:agreement|arrangement agreement|merger agreement)|signed (?:a|an) (?:\w+ )?(?:contract|agreement)|"
+        r"\b(?:definitive (?:(?:\w+ ){0,2}agreement|arrangement agreement|merger agreement)|"
+        r"signed (?:a|an) (?:\w+ ){0,3}(?:contract|agreement)|"
         r"(?:has been|was|been) awarded|awarded (?:a|an|the) (?:\w+ )?contract|purchase orders?|firm orders?|"
         r"entente definitive|convention d'arrangement|a obtenu (?:un|une) (?:\w+ )?(?:contrat|commande)|"
         r"s'est vu (?:octroyer|attribuer)|contrat ferme|commande ferme)\b"

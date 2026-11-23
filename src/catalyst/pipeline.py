@@ -86,7 +86,7 @@ class Pipeline:
         self.keywords = KeywordFilter(cfg.keywords)
         self.dedupe = Deduplicator(db)
         self.halts = HaltRegistry(db)
-        self.poller = FeedPoller(http)
+        self.poller = FeedPoller(http, cfg.sources.request_timeout_seconds)
         self.tracker = OutcomeTracker(db, provider)
         self.min_tier = Tier(cfg.settings.notifier.min_tier)
 

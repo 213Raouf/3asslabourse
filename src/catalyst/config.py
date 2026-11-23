@@ -20,6 +20,8 @@ class FeedConfig(BaseModel):
     enabled: bool = True
     tier: SourceTier = SourceTier.OFFICIAL_WIRE
     fetch_full_text: bool = True
+    # Empreinte TLS d'un vrai navigateur (curl_cffi) : requis pour les hôtes derrière un filtre anti-bot (Newsfile).
+    impersonate: bool = False
 
 
 class HaltsConfig(BaseModel):

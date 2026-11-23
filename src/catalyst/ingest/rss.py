@@ -50,11 +50,35 @@ def parse_feed(feed: FeedConfig, content: bytes | str, seen_at: datetime | None 
 
 
 class FeedPoller:
-    def __init__(self, client: httpx.AsyncClient):
+    def __init__(self, client: httpx.AsyncClient, timeout: float = 15.0):
         self.client = client
+        self.timeout = timeout
         self._etag: dict[str, str] = {}
         self._modified: dict[str, str] = {}
+        self._browser = None  # AsyncSession curl_cffi, créée à la demande
         self.last_error: dict[str, str] = {}
+
+    async def _get(self, feed: FeedConfig, headers: dict[str, str]):  # noqa: ANN202
+        if not feed.impersonate:
+            resp = await self.client.get(feed.url, headers=headers, follow_redirects=True)
+            resp.raise_for_status()
+            return resp
+        if self._browser is None:
+            from curl_cffi.requests import AsyncSession
+
+            self._browser = AsyncSession(impersonate="chrome")
+        resp = await self._browser.get(feed.url, headers=headers, timeout=self.timeout, allow_redirects=True)
+        # Un filtre anti-bot répond 200/202 avec du HTML : on ne le prend pas pour un flux valide.
+        if resp.status_code != 304:
+            resp.raise_for_status()
+            if not resp.content.lstrip().startswith(b"<?xml") and b"<rss" not in resp.content[:500]:
+                raise ValueError(f"réponse non-XML (HTTP {resp.status_code}, {len(resp.content)} octets)")
+        return resp
+
+    async def aclose(self) -> None:
+        if self._browser is not None:
+            await self._browser.close()
+            self._browser = None
 
     async def poll(self, feed: FeedConfig) -> list[NewsItem]:
         headers = {}
@@ -63,11 +87,10 @@ class FeedPoller:
         if modified := self._modified.get(feed.name):
             headers["If-Modified-Since"] = modified
         try:
-            resp = await self.client.get(feed.url, headers=headers, follow_redirects=True)
+            resp = await self._get(feed, headers)
             if resp.status_code == 304:
                 return []
-            resp.raise_for_status()
-        except httpx.HTTPError as exc:
+        except Exception as exc:  # httpx.HTTPError, curl_cffi RequestsError, ValueError (anti-bot)
             self.last_error[feed.name] = repr(exc)
             log.warning("flux %s indisponible : %r", feed.name, exc)
             return []

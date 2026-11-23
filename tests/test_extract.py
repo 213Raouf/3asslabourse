@@ -180,3 +180,12 @@ async def test_anthropic_extractor_handles_refusal_and_bad_json():
 def test_schema_requires_every_field():
     assert set(EXTRACTION_SCHEMA["required"]) == set(EXTRACTION_SCHEMA["properties"])
     assert EXTRACTION_SCHEMA["additionalProperties"] is False
+
+
+def test_definitive_supply_agreement_is_definitive_firmness():
+    item = news(
+        "Plantify Foods Announces US$4.5 Million Definitive Supply Agreement",
+        "Toronto - Plantify Foods, Inc. (TSXV: PTFY) announces that it has signed a definitive supply agreement "
+        "valued at US$4.5 million over two years.",
+    )
+    assert parse(item).firmness == Firmness.DEFINITIVE

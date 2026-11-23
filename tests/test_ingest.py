@@ -64,3 +64,49 @@ def test_dedupe_same_feed_cross_feed_and_distinct_companies():
     assert dd.find_duplicate(other_b, NOW) is None
     # hors fenêtre de 24 h : plus considéré comme doublon
     assert dd.find_duplicate(reprint, NOW + timedelta(days=2)) is None
+
+
+def test_impersonate_feed_rejects_antibot_html_and_accepts_rss(monkeypatch):
+    import asyncio
+
+    import httpx
+
+    from catalyst.ingest.rss import FeedPoller
+
+    class Resp:
+        def __init__(self, content, status=200):
+            self.content, self.status_code, self.headers = content, status, {}
+
+        def raise_for_status(self):
+            pass
+
+    class FakeSession:
+        def __init__(self, content):
+            self.content = content
+
+        async def get(self, *a, **k):
+            return Resp(self.content, 202 if b"<html" in self.content else 200)
+
+    feed = FeedConfig(name="newsfile_x", url="https://feeds.example/x", impersonate=True)
+
+    async def run(content):
+        poller = FeedPoller(httpx.AsyncClient())
+        poller._browser = FakeSession(content)
+        return poller, await poller.poll(feed)
+
+    poller, items = asyncio.run(run(b"<!DOCTYPE html><html><body>challenge</body></html>"))
+    assert items == [] and "newsfile_x" in poller.last_error
+    poller, items = asyncio.run(run(RSS))
+    assert len(items) == 2 and "newsfile_x" not in poller.last_error
+
+
+def test_issuer_bid_buyback_is_excluded_even_when_exchange_approval_matches_trigger():
+    from catalyst.config import load_config
+
+    kf = KeywordFilter(load_config("config").keywords)
+    ncib = (
+        "Torex Resources Announces Renewal of Normal Course Issuer Bid\n"
+        "announces that it has received approval from the Toronto Stock Exchange of its notice of intention"
+    )
+    assert not kf.match(ncib).passed
+    assert kf.match("Torex Resources announces approval of its mine permit").passed

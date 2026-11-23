@@ -101,6 +101,10 @@ def build_features(
 
     # Volatilité et liquidité pré-annonce
     f.atr = wilder_atr(daily_pre, atr_period)
+    # Titre sans échange (barres plates, volume 0) : ATR ≈ 0 => stop collé à l'entrée et taille démesurée.
+    # Une volatilité < 0,1 % du cours n'est pas une mesure exploitable : on la traite comme manquante.
+    if f.atr is not None and daily_pre and f.atr < 0.001 * daily_pre[-1].c:
+        f.atr = None
     if f.atr is None:
         f.add_flag(Flag.ATR_MISSING)
     f.adv20_shares, adv_value = average_daily_volume(daily_pre)

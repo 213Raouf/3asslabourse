@@ -13,8 +13,9 @@ feeds:
     enabled: true
     tier: OFFICIAL_WIRE
   - name: cnw_fr
+    # URL FR introuvable (404 testé le 2026-11-22) ; à retrouver sur newswire.ca/fr/rss
     url: https://www.newswire.ca/fr/rss/news-releases-list.rss
-    enabled: true
+    enabled: false
     tier: OFFICIAL_WIRE
   # GlobeNewswire — sociétés cotées (US + Canada)
   - name: globenewswire_public
@@ -26,12 +27,71 @@ feeds:
     url: https://www.prnewswire.com/rss/news-releases-list.rss
     enabled: true
     tier: OFFICIAL_WIRE
-  # À ajouter quand l'URL RSS est confirmée : Newsfile Corp (très utilisé par les juniors TSXV/CSE),
-  # Business Wire, Accesswire.
-  - name: newsfile
-    url: ""
-    enabled: false
+  # À ajouter quand l'URL RSS est confirmée : Business Wire, Accesswire.
+  # TheNewswire — très utilisé par les juniors CSE/TSXV (RSS public, vérifié 2026-11-22)
+  - name: thenewswire
+    url: https://www.thenewswire.com/rss
+    enabled: true
     tier: OFFICIAL_WIRE
+  # TMX Newsfile — wire n°1 des juniors TSXV/CSE (vérifié 2026-11-22). Les flux sont derrière un filtre anti-bot
+  # qui laisse passer l'empreinte TLS d'un navigateur (impersonate: true, via curl_cffi). Chaque flux sectoriel ne
+  # renvoie que les 10 derniers communiqués ; global/Last25Stories donne les 25 derniers toutes industries.
+  # Les pages de communiqués (www.newsfilecorp.com/release/...) sont, elles, bloquées par un défi JavaScript :
+  # fetch_full_text: false, on se contente du 1er paragraphe fourni par le flux (ville, date, société, annonce).
+  - name: newsfile_all
+    url: https://feeds.newsfilecorp.com/global/Last25Stories
+    impersonate: true
+    fetch_full_text: false
+  - name: newsfile_mining_metals
+    url: https://feeds.newsfilecorp.com/industry/mining-metals
+    impersonate: true
+    fetch_full_text: false
+  - name: newsfile_precious_metals
+    url: https://feeds.newsfilecorp.com/industry/precious-metals
+    impersonate: true
+    fetch_full_text: false
+  - name: newsfile_energy_metals
+    url: https://feeds.newsfilecorp.com/industry/energy-metals
+    impersonate: true
+    fetch_full_text: false
+  - name: newsfile_rare_earths
+    url: https://feeds.newsfilecorp.com/industry/rare-earths
+    impersonate: true
+    fetch_full_text: false
+  - name: newsfile_non_ferrous_metals
+    url: https://feeds.newsfilecorp.com/industry/non-ferrous-metals
+    impersonate: true
+    fetch_full_text: false
+  - name: newsfile_oil_gas
+    url: https://feeds.newsfilecorp.com/industry/oil-gas
+    impersonate: true
+    fetch_full_text: false
+  - name: newsfile_energy
+    url: https://feeds.newsfilecorp.com/industry/energy
+    impersonate: true
+    fetch_full_text: false
+  - name: newsfile_alternative_energy
+    url: https://feeds.newsfilecorp.com/industry/alternative-energy
+    impersonate: true
+    fetch_full_text: false
+  - name: newsfile_technology
+    url: https://feeds.newsfilecorp.com/industry/technology
+    impersonate: true
+    fetch_full_text: false
+  - name: newsfile_biotechnology
+    url: https://feeds.newsfilecorp.com/industry/biotechnology
+    impersonate: true
+    fetch_full_text: false
+  - name: newsfile_medical_pharmaceuticals
+    url: https://feeds.newsfilecorp.com/industry/medical-pharmaceuticals
+    impersonate: true
+    fetch_full_text: false
+  - name: newsfile_health
+    url: https://feeds.newsfilecorp.com/industry/health
+    impersonate: true
+    fetch_full_text: false
+  # Autres industries disponibles sur le même modèle : https://feeds.newsfilecorp.com/industry/<slug>
+  # (cannabis, psychedelics, crypto, blockchain, real-estate, utilities, ...).
 
 halts:
   # Liste officielle des halts US (Nasdaq Trader). Absence de la liste => NOT_HALTED pour les titres NASDAQ seulement.

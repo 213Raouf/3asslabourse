@@ -62,3 +62,12 @@ exclude:
   - reminds investors
   - deadline alert
   - recours collectif
+  # Rachats d'actions (NCIB / SIB) : ni catalyseur ni dilution, mais « approval » (de la bourse) les fait passer
+  - normal course issuer bid
+  - substantial issuer bid
+  - issuer bid
+  - share repurchase
+  - share buyback
+  - stock repurchase
+  - rachat d'actions
+  - offre publique de rachat

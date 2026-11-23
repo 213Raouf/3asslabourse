@@ -104,7 +104,7 @@ async def cmd_check_feeds(cfg: AppConfig, args: argparse.Namespace) -> int:
 
     status = 0
     async with _http(cfg) as http:
-        poller = FeedPoller(http)
+        poller = FeedPoller(http, cfg.sources.request_timeout_seconds)
         for feed in cfg.sources.feeds:
             if not feed.enabled or not feed.url:
                 print(f"- {feed.name:24s} désactivé")
@@ -127,6 +127,7 @@ async def cmd_check_feeds(cfg: AppConfig, args: argparse.Namespace) -> int:
             except httpx.HTTPError as exc:
                 status = 1
                 print(f"✗ {'nasdaq_halts':24s} ERREUR {exc!r}")
+        await poller.aclose()
     return status
 
 
@@ -257,13 +258,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _force_utf8() -> None:
+    """Console Windows (cp1252) : évite les UnicodeEncodeError sur les emojis et ✓ / ✗."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _force_utf8()
     args = build_parser().parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s : %(message)s",
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    # yfinance logue « possibly delisted » en ERROR pour des barres 1 min vides (normal sur les juniors illiquides) ;
+    # les vrais échecs restent tracés par YFinanceProvider (md.errors + drapeaux de qualité de données).
+    logging.getLogger("yfinance").setLevel(logging.CRITICAL)
     cfg = load_config(args.config)
     handlers = {
         "run": cmd_run,
