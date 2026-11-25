@@ -9,7 +9,7 @@ from datetime import datetime
 from catalyst.store.db import Database
 from catalyst.timeutil import iso, parse_iso
 
-HORIZONS = ["15m", "60m", "eod", "1d", "5d"]
+HORIZONS = ["open15m", "15m", "60m", "eod", "1d", "5d"]  # open15m : signaux hors séance seulement
 
 
 def percentile(values: list[float], q: float) -> float | None:

@@ -26,8 +26,12 @@ class EventType(StrEnum):
     TAKEOVER_TARGET = "TAKEOVER_TARGET"  # la société émettrice est la cible
     ACQUISITION = "ACQUISITION"  # la société émettrice achète
     MERGER = "MERGER"
-    STRATEGIC_REVIEW = "STRATEGIC_REVIEW"
-    REGULATORY_APPROVAL = "REGULATORY_APPROVAL"
+    STRATEGIC_REVIEW = "STRATEGIC_REVIEW"  # annoncé par la société elle-même (conseil d'administration)
+    REGULATORY_APPROVAL = "REGULATORY_APPROVAL"  # un régulateur APPROUVE un produit (FDA, EMA, Santé Canada...)
+    REGULATORY_MILESTONE = "REGULATORY_MILESTONE"  # étape : désignation, dépôt accepté, accord sur un protocole...
+    SHAREHOLDER_VOTE = "SHAREHOLDER_VOTE"  # vote des actionnaires (souvent sur un deal déjà connu)
+    CORPORATE_ACTION = "CORPORATE_ACTION"  # regroupement d'actions, changement de nom, conférences...
+    ACTIVISM = "ACTIVISM"  # un TIERS (actionnaire activiste) réclame quelque chose : opinion, pas décision
     FINANCING = "FINANCING"  # émission d'actions => dilutif
     EARNINGS = "EARNINGS"
     OTHER = "OTHER"
@@ -109,7 +113,10 @@ class Flag(StrEnum):
     FX_STATIC = "FX_STATIC"
     FX_MISSING = "FX_MISSING"
     OUTSIDE_SESSION = "OUTSIDE_SESSION"
+    EXTENDED_HOURS = "EXTENDED_HOURS"
     PENNY_STOCK = "PENNY_STOCK"
+    LARGE_CAP = "LARGE_CAP"
+    PRE_REVENUE = "PRE_REVENUE"
     # score
     NO_MONETARY_MODEL = "NO_MONETARY_MODEL"
     ESTIMATED_PREMIUM = "ESTIMATED_PREMIUM"
@@ -161,7 +168,10 @@ FLAG_LABELS_FR: dict[str, str] = {
     Flag.FX_STATIC: "taux de change statique",
     Flag.FX_MISSING: "taux de change manquant",
     Flag.OUTSIDE_SESSION: "hors séance",
+    Flag.EXTENDED_HOURS: "prix et volume pré/post-marché (peu de volume, écarts larges)",
     Flag.PENNY_STOCK: "penny stock",
+    Flag.LARGE_CAP: "grosse capitalisation : il faut une très grosse nouvelle pour bouger le cours",
+    Flag.PRE_REVENUE: "société sans revenus significatifs : un 1er produit approuvé change sa valeur",
     Flag.NO_MONETARY_MODEL: "pas de modèle chiffré pour ce type d'événement",
     Flag.ESTIMATED_PREMIUM: "prime estimée (valeur d'entreprise ≠ valeur des actions)",
     Flag.ACQUIRER_SIDE: "société acheteuse (impact incertain)",
@@ -345,6 +355,8 @@ class MarketFeatures(BaseModel):
     pct_from_52w_high: float | None = None
     rvol: float | None = None
     rvol_method: str | None = None
+    ext_price: float | None = None  # dernier prix pré/post-marché (hors séance seulement)
+    ext_volume: float | None = None  # volume pré/post-marché du jour
     session_state: str | None = None
     minutes_since_open: float | None = None
     halt: HaltInfo = Field(default_factory=HaltInfo)

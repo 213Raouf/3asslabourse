@@ -76,8 +76,17 @@ def _build_pipeline(cfg: AppConfig, db: Database, http: httpx.AsyncClient, args:
         notifier=_notifier(cfg, http, getattr(args, "dry_run", False)),
         http=http,
         llm=_llm(cfg, getattr(args, "no_llm", False)),
+        analyst=_analyst(cfg, db, getattr(args, "no_ai", False)),
         fetch_bodies=not offline,
     )
+
+
+def _analyst(cfg: AppConfig, db: Database, disabled: bool):  # noqa: ANN202
+    if disabled:
+        return None
+    from catalyst.analyst import build_analyst
+
+    return build_analyst(cfg.settings.analyst, db)
 
 
 def _since(value: str | None) -> datetime | None:
@@ -91,6 +100,7 @@ async def cmd_run(cfg: AppConfig, args: argparse.Namespace) -> int:
         pipeline = _build_pipeline(cfg, db, http, args)
         if args.once:
             stats = await pipeline.poll_once()
+            await pipeline.drain()
             print(json.dumps(stats, ensure_ascii=False))
             return 0
         log.info("démarrage : %d flux, poll toutes les %ds", len(cfg.sources.feeds), cfg.sources.poll_interval_seconds)
@@ -163,12 +173,32 @@ async def cmd_inject(cfg: AppConfig, args: argparse.Namespace) -> int:
         pipeline = _build_pipeline(cfg, db, http, args)
         news.db_id = db.insert_news(news, title_hash(news.title), "NEW", keyword_hits=pipeline.keywords.match(news.title).hits())
         result = await pipeline.analyze(news)
+        await pipeline.drain()
     print(f"\nRésultat : {result.status}" + (f" — niveau {result.score.tier.value}" if result.score else ""))
     if result.catalyst and result.catalyst.rejected:
         print(f"Rejeté : {result.catalyst.reject_reason}")
     if result.score and not result.alerted:
         print("Raisons : " + ("; ".join(result.score.reasons) or "—"))
     return 0
+
+
+async def cmd_ai_check(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """Un appel minimal par fournisseur et par modèle : vérifie clé, nom du modèle et format de sortie, quota quasi nul."""
+    from catalyst.analyst import build_analyst
+
+    db = Database(args.db or cfg.settings.database_path)
+    workflow = build_analyst(cfg.settings.analyst, db)
+    if workflow is None:
+        print("✗ aucun fournisseur IA utilisable : renseigner GEMINI_API_KEY (ou ANTHROPIC_API_KEY) dans .env")
+        return 1
+    status = 0
+    for provider, model, ok, note in await workflow.self_test():
+        print(f"{'✓' if ok else '✗'} {provider:10s} {model:28s} {note}")
+        status |= 0 if ok else 1
+    for backend, gateway in workflow.providers:
+        search = "oui" if backend.supports_search else "non"
+        print(f"  {backend.name}: recherche web {search} · cadence {gateway.rpm_max:g} req/min · {gateway.stats['retries']} nouvelle(s) tentative(s) pendant le test")
+    return status
 
 
 async def cmd_track(cfg: AppConfig, args: argparse.Namespace) -> int:
@@ -228,6 +258,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--once", action="store_true", help="un seul cycle puis sortie")
     p.add_argument("--dry-run", action="store_true", help="alertes dans la console au lieu de Discord")
     p.add_argument("--no-llm", action="store_true", help="force l'extraction par règles seules")
+    p.add_argument("--no-ai", action="store_true", help="désactive l'analyste IA (aucun appel à Gemini / Claude)")
 
     sub.add_parser("check-feeds", help="vérifie que chaque flux RSS répond")
 
@@ -239,6 +270,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--market-json", help="données de marché statiques (mode hors-ligne)")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--no-llm", action="store_true")
+    p.add_argument("--no-ai", action="store_true")
+
+    sub.add_parser("ai-check", help="teste les fournisseurs IA (clé, modèles, format de sortie) avec un appel minimal")
 
     p = sub.add_parser("track", help="mesure les résultats arrivés à échéance")
     p.add_argument("--market-json")
@@ -283,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
         "run": cmd_run,
         "check-feeds": cmd_check_feeds,
         "inject": cmd_inject,
+        "ai-check": cmd_ai_check,
         "track": cmd_track,
         "report": cmd_report,
         "replay": cmd_replay,

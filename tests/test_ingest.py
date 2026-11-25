@@ -110,3 +110,23 @@ def test_issuer_bid_buyback_is_excluded_even_when_exchange_approval_matches_trig
     )
     assert not kf.match(ncib).passed
     assert kf.match("Torex Resources announces approval of its mine permit").passed
+
+
+def test_httpx_feed_304_is_not_an_error():
+    import asyncio
+
+    import httpx
+
+    from catalyst.ingest.rss import FeedPoller
+
+    def handler(request):
+        return httpx.Response(304)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            poller = FeedPoller(client)
+            items = await poller.poll(FeedConfig(name="f", url="https://x.test/rss"))
+            return items, poller.last_error
+
+    items, errors = asyncio.run(run())
+    assert items == [] and errors == {}

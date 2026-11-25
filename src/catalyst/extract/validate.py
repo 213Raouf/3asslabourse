@@ -14,6 +14,7 @@ import re
 from rapidfuzz import fuzz
 
 from catalyst.extract.deterministic import (
+    OFFER_EVENTS,
     DeterministicParse,
     MoneyMention,
     canonical_exchange,
@@ -32,6 +33,13 @@ _CAUTION_ORDER = [
     Firmness.DEFINITIVE,
 ]
 _VALID_EXCHANGES = {"TSX", "TSXV", "CSE", "CBOE_CA", "NASDAQ", "NYSE", "NYSE_AMERICAN", "OTC"}
+MONETARY_EVENTS = {
+    EventType.CONTRACT_WIN, EventType.TAKEOVER_TARGET, EventType.MERGER, EventType.ACQUISITION, EventType.FINANCING,
+}  # fmt: skip
+_AMOUNT_FLAGS = {
+    Flag.AMOUNT_UNGROUNDED, Flag.AMOUNT_FROM_RULES, Flag.CURRENCY_ASSUMED, Flag.DURATION_FROM_LLM,
+    Flag.MULTI_YEAR_UNSPECIFIED, Flag.DURATION_UNKNOWN,
+}  # fmt: skip
 
 
 def _close(a: float, b: float, tol: float = 0.01) -> bool:
@@ -156,7 +164,7 @@ def build_catalyst(
         cat.add_flag(Flag.DILUTION)
 
     # 7. Prix offert par action (M&A) -------------------------------------------------------
-    if cat.event_type in (EventType.TAKEOVER_TARGET, EventType.MERGER):
+    if cat.event_type in OFFER_EVENTS:
         if det.offer_price is not None:
             cat.offer_price_per_share = det.offer_price.value
             cat.offer_currency = det.offer_price.currency or det.default_currency(cat.listing)
@@ -166,6 +174,13 @@ def build_catalyst(
                 cat.offer_currency = llm.offer_currency or det.default_currency(cat.listing)
             else:
                 cat.add_flag(Flag.OFFER_PRICE_UNGROUNDED)
+
+    # 8. Montant et durée n'ont de sens que pour les événements chiffrables ----------------------
+    # (sinon on affiche « 1,6 G$ » cité dans une lettre d'activiste, ou les actifs gérés par le fonds acheteur)
+    if cat.event_type not in MONETARY_EVENTS:
+        cat.monetary_value = cat.value_usd = cat.currency = None
+        cat.duration_months = None
+        cat.flags = [f for f in cat.flags if f not in _AMOUNT_FLAGS]
 
     cat.counterparty = llm.counterparty if llm else None
     cat.confidence = llm.confidence if llm is not None else rules_confidence

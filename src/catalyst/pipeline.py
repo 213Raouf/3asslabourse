@@ -10,7 +10,8 @@ import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from typing import TYPE_CHECKING
+from datetime import timedelta, datetime
 
 import httpx
 
@@ -26,6 +27,7 @@ from catalyst.market.fx import FxRates
 from catalyst.market.halts import HaltRegistry, parse_halt_notice
 from catalyst.models import (
     Catalyst,
+    MarketData,
     Flag,
     HaltStatus,
     MarketFeatures,
@@ -34,17 +36,28 @@ from catalyst.models import (
     ScoreResult,
     Tier,
 )
-from catalyst.notify.discord import Notifier, build_alert_messages, build_halt_message
+from catalyst.notify.discord import (
+    Notifier,
+    build_alert_messages,
+    build_analysis_message,
+    build_triage_message,
+    build_halt_message,
+    build_us_halt_message,
+)
 from catalyst.notify.format import fmt_time_et
 from catalyst.outcomes.tracker import OutcomeTracker, outcome_targets
 from catalyst.quant.features import build_features
 from catalyst.quant.score import score_event
 from catalyst.store.db import Database
 from catalyst.textutil import title_hash
-from catalyst.timeutil import utcnow
+from catalyst.timeutil import session_state, utcnow
+
+if TYPE_CHECKING:
+    from catalyst.analyst.agents import AnalystWorkflow
 
 log = logging.getLogger(__name__)
 
+RESUME_SETTLE_MINUTES = 5  # après la levée d'un halt, attendre les premières transactions avant le suivi
 _TIER_RANK = {Tier.A: 0, Tier.B: 1, Tier.C: 2}
 
 
@@ -60,6 +73,20 @@ class ProcessResult:
     notes: list[str] = field(default_factory=list)
 
 
+@dataclass
+class RecheckItem:
+    """Alerte reçue hors séance ou pendant un halt : à re-mesurer quand le marché pourra la juger."""
+
+    news: NewsItem
+    catalyst: Catalyst
+    catalyst_id: int
+    tier: Tier
+    price: float | None
+    was_halted: bool
+    created: datetime
+    resumed_seen_at: datetime | None = None
+
+
 class Pipeline:
     def __init__(
         self,
@@ -71,10 +98,15 @@ class Pipeline:
         notifier: Notifier | None,
         http: httpx.AsyncClient,
         llm: LLMExtractor | None = None,
+        analyst: AnalystWorkflow | None = None,
         fetch_bodies: bool = True,
         clock: Callable[[], datetime] = utcnow,
     ):
         self.clock = clock
+        self.analyst = analyst
+        self._background: set[asyncio.Task] = set()
+        self._rechecks: dict[int, RecheckItem] = {}
+        self._us_halts_alerted: set[tuple[str, str]] = set()
         self.cfg = cfg
         self.db = db
         self.provider = provider
@@ -96,9 +128,14 @@ class Pipeline:
         batches = await asyncio.gather(*(self.poller.poll(f) for f in feeds))
         halts = self.cfg.sources.halts
         if halts.enabled and halts.nasdaq_rss:
-            await self.halts.refresh_us(self.http, halts.nasdaq_rss)
+            if await self.halts.refresh_us(self.http, halts.nasdaq_rss):
+                await self._us_halt_prealerts()
         stats: dict[str, int] = {}
         items = sorted((i for batch in batches for i in batch), key=lambda i: i.t_published or i.t_seen)
+        max_age = self.cfg.sources.max_item_age_hours
+        if max_age > 0:
+            cutoff = self.clock() - timedelta(hours=max_age)
+            items = [i for i in items if i.t_published is None or i.t_published >= cutoff]
         fetch_by_feed = {f.name: f.fetch_full_text for f in feeds}
         for item in items:
             try:
@@ -108,7 +145,17 @@ class Pipeline:
                 stats["ERROR"] = stats.get("ERROR", 0) + 1
                 continue
             stats[result.status] = stats.get(result.status, 0) + 1
+        if self._rechecks:
+            try:
+                await self.run_rechecks()
+            except Exception:  # un suivi raté ne doit jamais arrêter la boucle
+                log.exception("erreur pendant le suivi des alertes")
         return stats
+
+    async def drain(self) -> None:
+        """Attend la fin des tâches de fond (analyses IA) : utile pour « run --once » et « inject »."""
+        if self._background:
+            await asyncio.gather(*self._background, return_exceptions=True)
 
     async def run_forever(self) -> None:
         interval = self.cfg.sources.poll_interval_seconds
@@ -232,21 +279,8 @@ class Pipeline:
             self.db.update_news(item.db_id, status=NewsStatus.REJECTED, error=cat.reject_reason)
             return ProcessResult(status=NewsStatus.REJECTED, news_id=item.db_id, catalyst=cat)
 
-        revenue_rate, _ = self.fx.to_usd(md.financial_currency or quote_ccy)
-        halt = self.halts.status(cat.listing, now)
         th = self.cfg.thresholds
-        features = build_features(
-            md,
-            t_published=item.t_published,
-            now=now,
-            halt=halt,
-            fx_rate=quote_rate,
-            fx_source=quote_source,
-            revenue_fx_rate=revenue_rate,
-            atr_period=th.risk.atr_period,
-            rvol_min_minutes=th.rvol.min_minutes_since_open,
-            rvol_min_sessions=th.rvol.min_history_sessions,
-        )
+        features = self._measure(cat, md, item, now)
         snapshot_id = self.db.insert_snapshot(catalyst_id, features)
         score = score_event(cat, features, th, self.cfg.margins, settings.paper)
         score_id = self.db.insert_score(catalyst_id, snapshot_id, score, now)
@@ -269,7 +303,40 @@ class Pipeline:
         )
         if self.notifier is not None and _TIER_RANK[score.tier] <= _TIER_RANK[self.min_tier]:
             result.alerted = await self._alert(item, cat, features, score, score_id)
+            if result.alerted and settings.notifier.recheck:
+                halted = features.halt.status == HaltStatus.HALTED
+                if halted or features.session_state != "OPEN":
+                    self._rechecks[score_id] = RecheckItem(
+                        news=item, catalyst=cat, catalyst_id=catalyst_id, tier=score.tier,
+                        price=features.last_price, was_halted=halted, created=now,
+                    )  # fmt: skip
         return result
+
+    # ------------------------------------------------------------- mesures de marché
+    def _measure(self, cat: Catalyst, md: MarketData, item: NewsItem, now: datetime) -> MarketFeatures:
+        assert cat.listing is not None
+        quote_ccy = md.quote_currency or ("CAD" if cat.listing.is_canadian else "USD")
+        quote_rate, quote_source = self.fx.to_usd(quote_ccy)
+        revenue_rate, _ = self.fx.to_usd(md.financial_currency or quote_ccy)
+        th = self.cfg.thresholds
+        return build_features(
+            md,
+            t_published=item.t_published,
+            now=now,
+            halt=self.halts.status(cat.listing, now),
+            fx_rate=quote_rate,
+            fx_source=quote_source,
+            revenue_fx_rate=revenue_rate,
+            atr_period=th.risk.atr_period,
+            rvol_min_minutes=th.rvol.min_minutes_since_open,
+            rvol_min_sessions=th.rvol.min_history_sessions,
+            ext_min_dollar_volume=th.rvol.ext_min_dollar_volume,
+        )
+
+    # ------------------------------------------------------------- alertes
+    def _wants_analysis(self, score: ScoreResult) -> bool:
+        cfg = self.cfg.settings.analyst
+        return self.analyst is not None and _TIER_RANK[score.tier] <= _TIER_RANK[Tier(cfg.min_tier)]
 
     async def _alert(
         self, item: NewsItem, cat: Catalyst, feat: MarketFeatures, score: ScoreResult, score_id: int
@@ -278,7 +345,10 @@ class Pipeline:
         t_alert = self.clock()
         origin = item.t_published or item.t_seen
         latency = (t_alert - origin).total_seconds()
-        messages = build_alert_messages(item, cat, feat, score, latency_seconds=latency, score_id=score_id)
+        wants_analysis = self._wants_analysis(score)
+        messages = build_alert_messages(
+            item, cat, feat, score, latency_seconds=latency, score_id=score_id, analyst_pending=wants_analysis
+        )
         ok, err = await self.notifier.send(messages)
         if not ok:
             log.warning("alerte non livrée (%s) : %s", self.notifier.channel, err)
@@ -296,4 +366,133 @@ class Pipeline:
         )
         if feat.halt.status == HaltStatus.HALTED:
             log.info("alerte %s envoyée PENDANT le halt", cat.listing.yahoo_symbol if cat.listing else "?")
+        if ok and wants_analysis:
+            # L'alerte part tout de suite ; l'analyse IA (3 agents, limites de débit respectées) suit dans un message séparé.
+            if len(self._background) >= self.cfg.settings.analyst.max_pending:
+                log.warning("analyse IA ignorée pour %s : %d analyses déjà en attente", cat.listing.yahoo_symbol if cat.listing else "?", len(self._background))
+            else:
+                task = asyncio.create_task(self._send_analysis(item, cat, feat, score, score_id))
+                self._background.add(task)
+                task.add_done_callback(self._background.discard)
         return ok
+
+    async def _send_analysis(
+        self, item: NewsItem, cat: Catalyst, feat: MarketFeatures, score: ScoreResult, score_id: int
+    ) -> None:
+        assert self.analyst is not None and self.notifier is not None
+        try:
+            result = await self.analyst.analyze(item, cat, feat, score)
+        except Exception:  # l'analyse est un bonus : elle ne doit jamais casser la boucle
+            log.exception("analyse IA en échec pour %r", item.title)
+            return
+        if result is None:
+            log.warning("analyse IA indisponible pour %s (aucun fournisseur n'a répondu)", cat.listing.yahoo_symbol if cat.listing else "?")
+            self.db.insert_alert(
+                score_id=score_id, news_id=item.db_id, kind="analysis_failed", tier=score.tier.value, channel=self.notifier.channel,
+                t_alert=self.clock(), latency_seconds=None, delivered=False, error="aucun fournisseur disponible", payload=None,
+            )  # fmt: skip
+            return
+        if result.analysis is not None:
+            messages = build_analysis_message(cat, score, result)
+        elif result.triage is not None and result.stopped_by_filter:
+            messages = build_triage_message(cat, score, result)
+        else:
+            log.warning("analyse IA incomplète pour %s : %s", cat.listing.yahoo_symbol if cat.listing else "?", [s.note for s in result.stages if not s.ok])
+            return
+        ok, err = await self.notifier.send(messages)
+        self.db.insert_alert(
+            score_id=score_id, news_id=item.db_id, kind="analysis" if result.analysis else "triage", tier=score.tier.value,
+            channel=self.notifier.channel, t_alert=self.clock(), latency_seconds=None, delivered=ok, error=err,
+            payload=result.model_dump(mode="json"),
+        )  # fmt: skip
+
+    # ------------------------------------------------------------- suivi (réouverture / ouverture)
+    def _recheck_due(self, item: RecheckItem, now: datetime) -> bool:
+        cfg = self.cfg.settings.notifier
+        state, minutes = session_state(now)
+        if item.was_halted:
+            assert item.catalyst.listing is not None
+            if self.halts.status(item.catalyst.listing, now).status == HaltStatus.HALTED:
+                item.resumed_seen_at = None
+                return False  # toujours suspendu
+            if state == "CLOSED":
+                return False
+            # Halt levé (même en pré/après-marché : PYPD a repris à 16 h 20) : quelques minutes pour les premiers échanges
+            if item.resumed_seen_at is None:
+                item.resumed_seen_at = now
+            return now - item.resumed_seen_at >= timedelta(minutes=RESUME_SETTLE_MINUTES)
+        if state != "OPEN":
+            return False
+        return minutes is not None and minutes >= cfg.recheck_after_open_minutes
+
+    async def run_rechecks(self, now: datetime | None = None) -> int:
+        now = now or self.clock()
+        max_age = timedelta(hours=self.cfg.settings.notifier.recheck_max_age_hours)
+        done = 0
+        for score_id, item in list(self._rechecks.items()):
+            if now - item.created > max_age:
+                self._rechecks.pop(score_id, None)
+                continue
+            if not self._recheck_due(item, now):
+                continue
+            self._rechecks.pop(score_id, None)
+            await self._recheck(item, now)
+            done += 1
+        return done
+
+    async def _recheck(self, item: RecheckItem, now: datetime) -> None:
+        cat = item.catalyst
+        assert cat.listing is not None
+        md = await asyncio.to_thread(self.provider.fetch, cat.listing.yahoo_symbol)
+        feat = self._measure(cat, md, item.news, now)
+        settings = self.cfg.settings
+        score = score_event(cat, feat, self.cfg.thresholds, self.cfg.margins, settings.paper)
+        snapshot_id = self.db.insert_snapshot(item.catalyst_id, feat)
+        # origin « recheck » : n'entre pas dans le rejeu des seuils (seul le score live compte)
+        score_id = self.db.insert_score(item.catalyst_id, snapshot_id, score, now, origin="recheck")
+        if self.notifier is None:
+            return
+        messages = build_alert_messages(
+            item.news, cat, feat, score, latency_seconds=None, score_id=score_id, followup_of=(item.tier, item.price)
+        )
+        ok, err = await self.notifier.send(messages)
+        self.db.insert_alert(
+            score_id=score_id, news_id=item.news.db_id, kind="recheck", tier=score.tier.value, channel=self.notifier.channel,
+            t_alert=self.clock(), latency_seconds=None, delivered=ok, error=err, payload=messages[0],
+        )  # fmt: skip
+        log.info("suivi %s : niveau %s → %s", cat.listing.yahoo_symbol, item.tier.value, score.tier.value)
+
+    # ------------------------------------------------------------- pré-alertes halt (US)
+    async def _us_halt_prealerts(self) -> None:
+        cfg = self.cfg.settings.notifier
+        if not cfg.us_halt_alerts or self.notifier is None:
+            return
+        now = self.clock()
+        for symbol, info in self.halts.current_us(now).items():
+            if (info.reason or "") not in cfg.us_halt_reasons or info.since is None:
+                continue
+            key = (symbol, info.since.isoformat())
+            if key in self._us_halts_alerted:
+                continue
+            self._us_halts_alerted.add(key)
+            if now - info.since > timedelta(minutes=20):  # halt ancien (ex. au démarrage du bot) : pas de pré-alerte
+                continue
+            try:
+                md = await asyncio.to_thread(self.provider.fetch, symbol.replace(".", "-"))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("pré-alerte halt %s : données de marché indisponibles (%r)", symbol, exc)
+                continue
+            rate, _ = self.fx.to_usd(md.quote_currency or "USD")
+            mcap_usd = md.market_cap * rate if md.market_cap and rate else None
+            if mcap_usd is None or mcap_usd > cfg.us_halt_max_mcap_usd:
+                continue
+            daily = md.daily_bars()[-20:]
+            adv_usd = (sum(b.v * b.c for b in daily) / len(daily)) * (rate or 1) if daily else None
+            messages = build_us_halt_message(symbol, info.reason, fmt_time_et(info.since), mcap_usd, md.last_price, adv_usd)
+            ok, err = await self.notifier.send(messages)
+            self.db.insert_alert(
+                score_id=None, news_id=None, kind="halt_us", tier=None, channel=self.notifier.channel,
+                t_alert=self.clock(), latency_seconds=(self.clock() - info.since).total_seconds(), delivered=ok,
+                error=err, payload=messages[0],
+            )  # fmt: skip
+            log.info("pré-alerte halt %s (%s, cap %.0f M$)", symbol, info.reason, mcap_usd / 1e6)

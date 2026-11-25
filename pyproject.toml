@@ -20,7 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # Extracteur LLM optionnel (Claude). Le pipeline fonctionne sans, en mode « rules ».
-llm = ["anthropic>=2.0"]
+llm = ["anthropic>=2.0", "google-genai>=3.6"]  # Claude et/ou Gemini (analyste IA, extracteur)
 dev = ["pytest>=8", "pytest-asyncio>=0.23"]
 
 [project.scripts]

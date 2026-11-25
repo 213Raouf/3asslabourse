@@ -14,7 +14,50 @@ extractor:
 notifier:
   kind: discord          # discord | console
   min_tier: B            # A = seulement le meilleur ; B = aussi les signaux à données partielles
-  notify_halts: false    # true = message court à chaque avis de halt CIRO / Nasdaq
+  notify_halts: false    # true = message court à chaque avis de halt CIRO (Canada)
+  # Pré-alerte halts US (Nasdaq Trader) : la bourse gèle souvent le titre AVANT la publication du communiqué.
+  us_halt_alerts: true
+  us_halt_reasons: [T1, T2, T12, H10]   # T1 nouvelle en attente, T2 publiée, T12 infos demandées, H10 suspension SEC (LUDP / M = volatilité, exclus)
+  us_halt_max_mcap_usd: 300000000
+  # Suivi : alerte arrivée hors séance ou pendant un halt -> nouveau message quand le marché peut la juger
+  recheck: true
+  recheck_after_open_minutes: 6
+  recheck_max_age_hours: 20
+
+# Analyste IA : workflow en 3 agents (filtre -> recherche -> analyste) qui explique chaque alerte
+# (signe, interprétation, gestion typique, pièges). Ne modifie jamais le niveau A/B/C (score déterministe, rejouable).
+analyst:
+  enabled: true
+  providers: [gemini, anthropic]   # le 1er utilisable = principal ; les suivants = secours (quota épuisé, panne)
+  min_tier: B                      # analyse les alertes A et B
+  triage: true                     # agent 1 : écarte le bruit (les alertes A passent toujours)
+  research: true                   # agent 2 : recherche web, SEULEMENT si un fournisseur la propose
+  max_pending: 6                   # analyses en attente au maximum
+  max_tokens: 16000
+  dossier_timeout_seconds: 25
+  # Limite de débit atteinte (429) : on attend le délai indiqué par le serveur (sinon backoff exponentiel + jitter), puis on retente.
+  retry:
+    max_attempts: 4
+    base_delay_seconds: 2
+    max_wait_seconds: 90
+    total_deadline_seconds: 300
+  gemini:                          # clé : GEMINI_API_KEY
+    enabled: true
+    requests_per_minute: 5         # on reste SOUS la limite par minute ; vérifier la vôtre : aistudio.google.com/rate-limit
+    max_concurrency: 1
+    google_search: false           # Grounding with Google Search = payant (indisponible sur le plan gratuit)
+    models: {triage: gemini-3.5-flash-lite, research: gemini-3.6-flash, analyst: gemini-3.6-flash}   # 3.8-flash : surchargé (503/504) lors du test du 24/11
+    thinking: {triage: low, research: low, analyst: medium}   # minimal | low | medium | high
+    timeout_seconds: 120
+  anthropic:                       # clé : ANTHROPIC_API_KEY
+    enabled: true
+    requests_per_minute: 0         # 0 = pas de limite proactive
+    max_concurrency: 2
+    web_search: true
+    web_search_max_uses: 6
+    models: {triage: claude-haiku-5-5, research: claude-opus-5-5, analyst: claude-opus-5-5}
+    effort: {triage: low, research: medium, analyst: high}
+    timeout_seconds: 240
 
 market:
   provider: yfinance

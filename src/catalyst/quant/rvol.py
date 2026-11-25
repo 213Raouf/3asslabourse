@@ -65,3 +65,46 @@ def compute_rvol(
         if expected > 0:
             return today_volume / expected, "DEFAULT_CURVE"
     return None, None
+
+
+EXT_PRE_START = -330.0  # 4 h 00 HE, en minutes depuis l'ouverture de 9 h 30
+EXT_POST_START = 391.0  # 16 h 01 HE (la barre de 16 h 00 contient l'enchère de clôture, pas l'après-marché)
+EXT_POST_END = 630.0  # 20 h 00 HE
+
+
+def extended_window(state: str, now: datetime) -> tuple[float, float] | None:
+    """Fenêtre pré/post-marché écoulée aujourd'hui, en minutes depuis l'ouverture : (début, maintenant)."""
+    m = minutes_since_open(now)
+    if state == "PRE" and m > EXT_PRE_START:
+        return EXT_PRE_START, m
+    if state == "POST" and m > EXT_POST_START:
+        return EXT_POST_START, min(m, EXT_POST_END)
+    return None
+
+
+def compute_extended(
+    intraday: list[Bar], now: datetime, state: str, *, min_sessions: int = 3
+) -> tuple[float | None, float | None, float | None, float]:
+    """Hors séance : (dernier prix, volume du jour, RVOL vs même fenêtre des séances précédentes, $ échangés)."""
+    window = extended_window(state, now)
+    if window is None:
+        return None, None, None, 0.0
+    start, end = window
+    today = et_date(now)
+    today_bars = [b for b in intraday if et_date(b.t) == today and start <= minutes_since_open(b.t) < end and b.t <= now]
+    if not today_bars:
+        return None, None, None, 0.0
+    price = today_bars[-1].c
+    volume = sum(b.v for b in today_bars)
+    dollars = sum(b.v * b.c for b in today_bars)
+    per_session: dict = defaultdict(float)
+    for b in intraday:
+        d = et_date(b.t)
+        if d < today and start <= minutes_since_open(b.t) < end:
+            per_session[d] += b.v
+    history = [v for v in per_session.values() if v > 0]
+    rvol = None
+    if len(history) >= min_sessions:
+        expected = sum(history) / len(history)
+        rvol = volume / expected if expected > 0 else None
+    return price, volume, rvol, dollars

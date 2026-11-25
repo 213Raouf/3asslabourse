@@ -19,19 +19,32 @@ materiality:
   premium_ramp: [0.05, 0.40]
   # Événements sans modèle monétaire : score a priori (plafonné au niveau B).
   event_priors:
-    REGULATORY_APPROVAL: 0.45
-    STRATEGIC_REVIEW: 0.35
+    REGULATORY_APPROVAL: 0.55     # approbation officielle d'un régulateur (FDA, EMA, Santé Canada, permis)
+    REGULATORY_MILESTONE: 0.25    # étape : désignation, dépôt accepté, accord sur un protocole, CRL
+    STRATEGIC_REVIEW: 0.35        # annoncé par le conseil de la société
     MERGER: 0.35
     ACQUISITION: 0.20
+    ACTIVISM: 0.15                # lettre d'un actionnaire : opinion, pas décision
     EARNINGS: 0.15
     OTHER: 0.10
+    SHAREHOLDER_VOTE: 0.05        # vote / formalité sur un deal déjà connu
+    CORPORATE_ACTION: 0.0         # regroupement d'actions, changement de nom, conférences
     FINANCING: 0.0
     CONTRACT_WIN: 0.25
     TAKEOVER_TARGET: 0.40
+  # Événements sans modèle chiffré : coefficient selon la capitalisation en USD ([plafond, coefficient]).
+  mcap_scale: [[300000000, 1.0], [2000000000, 0.85], [10000000000, 0.6], [1.0e30, 0.2]]
+  large_cap_usd: 10000000000
+  # Société sans revenus significatifs (revenus TTM < 5 % de la cap., ou inconnus) : bonus sur une approbation
+  pre_revenue_max_ratio: 0.05
+  pre_revenue_boost:
+    REGULATORY_APPROVAL: 1.35
 
 priced_in:
   fresh_max_atr: 0.5          # mouvement depuis la publication < 0,5 ATR => FRESH
   priced_in_min_atr: 2.0      # > 2 ATR => PRICED_IN
+  priced_in_min_atr_by_event: # catalyseurs binaires : la réaction normale dépasse largement 2 ATR
+    REGULATORY_APPROVAL: 5.0
   priced_in_fraction: 0.8     # M&A : 80 % de la prime déjà captée => PRICED_IN
   min_merger_spread: 0.03     # M&A : écart restant vs prix d'offre < 3 % => PRICED_IN
   market_disagrees_atr: -1.0  # baisse > 1 ATR après une bonne nouvelle => drapeau
@@ -40,6 +53,7 @@ rvol:
   high: 3.0
   min_minutes_since_open: 5
   min_history_sessions: 3
+  ext_min_dollar_volume: 250000   # pré/post-marché : RVOL pris en compte seulement au-delà de ce volume en $
 
 liquidity:
   min_adv_usd:
@@ -61,3 +75,5 @@ risk:
 tiers:
   a_min_materiality: 0.60
   b_min_materiality: 0.35
+  # Types pouvant atteindre A sans modèle chiffré, si l'activité est confirmée (halt ou RVOL élevé)
+  a_without_monetary_model: [REGULATORY_APPROVAL]

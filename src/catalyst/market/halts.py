@@ -106,6 +106,12 @@ class HaltRegistry:
         return True
 
     # --- lecture ---
+    def current_us(self, now: datetime) -> dict[str, HaltInfo]:
+        """Halts US en cours selon la dernière liste Nasdaq Trader (vide si la liste est trop ancienne)."""
+        if self._us_fetched_at is None or now - self._us_fetched_at > self.us_max_age:
+            return {}
+        return dict(self._us_halts)
+
     def status(self, listing: Listing, now: datetime) -> HaltInfo:
         if listing.is_canadian:
             row = self.db.get_halt(listing.symbol, "CA")

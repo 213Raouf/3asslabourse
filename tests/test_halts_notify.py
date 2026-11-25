@@ -85,12 +85,15 @@ def _alert_messages(cfg):  # noqa: ANN001, ANN202
 def test_alert_messages_respect_discord_limits_and_carry_prompt(cfg):
     messages = _alert_messages(cfg)
     summary, prompt = messages[0], "".join(m["content"] for m in messages[1:])
-    assert "Niveau A" in summary["content"] and len(summary["content"]) <= 2000
+    assert "niveau A" in summary["content"] and "À REGARDER MAINTENANT" in summary["content"]
+    assert len(summary["content"]) <= 2000
     embed = summary["embeds"][0]
     assert len(embed["title"]) <= 256 and len(embed["fields"]) <= 25
     assert all(len(f["value"]) <= 1024 for f in embed["fields"])
     names = [f["name"] for f in embed["fields"]]
-    assert "Qualité des données" in names and "Checklist avant décision" in names
+    assert names[0].startswith("Les 4 feux") and "Qualité des données" in names
+    lights = embed["fields"][0]["value"]
+    assert "Capitalisation" in lights and "Halt EN COURS" in lights and "Liquidité" in lights
     assert all(len(m["content"]) <= 2000 for m in messages)
     assert "$ABX" in prompt and "rien trouvé" in prompt and "Ne donne aucune recommandation" in prompt
     assert "SEDAR+" in prompt and "dilution" in prompt

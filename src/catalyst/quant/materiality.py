@@ -44,19 +44,44 @@ class MaterialityResult:
     flags: list[str] = field(default_factory=list)
 
 
-def _prior(cat: Catalyst, cfg: MaterialityConfig, flags: list[str]) -> MaterialityResult:
+def is_pre_revenue(feat: MarketFeatures, cfg: MaterialityConfig) -> bool:
+    """Pas de revenus connus, ou revenus TTM < x % de la capitalisation (biotech avant son 1er produit...)."""
+    if feat.market_cap_usd is None:
+        return False
+    if feat.revenue_ttm_usd is None:
+        return True
+    return feat.revenue_ttm_usd / feat.market_cap_usd < cfg.pre_revenue_max_ratio
+
+
+def _prior(cat: Catalyst, cfg: MaterialityConfig, flags: list[str], feat: MarketFeatures | None = None) -> MaterialityResult:
     prior = cfg.event_priors.get(cat.event_type, 0.1)
     factor = cfg.firmness_of(Firmness.RUMOR) if cat.firmness == Firmness.RUMOR else 1.0
     if cat.dilution_flag and cat.event_type != EventType.FINANCING:
         factor *= cfg.dilution_penalty
+    comps: dict[str, float | None] = {}
+    if feat is not None:
+        # Sans montant à rapporter à la taille de la société, c'est la capitalisation qui fait l'échelle.
+        cap_factor = cfg.mcap_factor(feat.market_cap_usd)
+        if cap_factor != 1.0:
+            comps["mcap_factor"] = cap_factor
+            factor *= cap_factor
+        if feat.market_cap_usd is not None and feat.market_cap_usd >= cfg.large_cap_usd:
+            flags.append(Flag.LARGE_CAP)
+        boost = cfg.pre_revenue_boost.get(cat.event_type)
+        if boost and is_pre_revenue(feat, cfg):
+            comps["pre_revenue_boost"] = boost
+            factor *= boost
+            flags.append(Flag.PRE_REVENUE)
     flags.append(Flag.NO_MONETARY_MODEL)
-    return MaterialityResult(score=prior * factor, has_monetary_model=False, firmness_factor=factor, flags=flags)
+    return MaterialityResult(
+        score=min(prior * factor, 1.0), has_monetary_model=False, components=comps, firmness_factor=factor, flags=flags
+    )
 
 
 def _contract(cat: Catalyst, feat: MarketFeatures, cfg: MaterialityConfig, margins: SectorMargins) -> MaterialityResult:
     flags: list[str] = []
     if cat.value_usd is None or (feat.market_cap_usd is None and feat.revenue_ttm_usd is None):
-        return _prior(cat, cfg, flags)
+        return _prior(cat, cfg, flags, feat)
     years = max((cat.duration_months or 12) / 12.0, 1.0)
     annual = cat.value_usd / years
     margin = margins.margin_for(feat.sector)
@@ -94,7 +119,7 @@ def _takeover(cat: Catalyst, feat: MarketFeatures, cfg: MaterialityConfig) -> Ma
         premium = cat.value_usd / feat.market_cap_usd - 1
         flags.append(Flag.ESTIMATED_PREMIUM)
     if premium is None:
-        return _prior(cat, cfg, flags)
+        return _prior(cat, cfg, flags, feat)
     factor = cfg.firmness_of(cat.firmness)
     score = ramp_lin(premium, *cfg.premium_ramp) * factor
     comps: dict[str, float | None] = {"premium": premium}
@@ -117,9 +142,10 @@ def compute_materiality(
         return _contract(cat, feat, cfg, margins)
     if cat.event_type == EventType.TAKEOVER_TARGET:
         return _takeover(cat, feat, cfg)
-    if cat.event_type == EventType.MERGER and cat.offer_price_quote_ccy:
+    if cat.event_type in (EventType.MERGER, EventType.SHAREHOLDER_VOTE) and cat.offer_price_quote_ccy:
+        # Vote sur un rachat déjà connu : le cours de référence intègre déjà l'offre => prime ~0, écart restant affiché
         return _takeover(cat, feat, cfg)
-    result = _prior(cat, cfg, [])
+    result = _prior(cat, cfg, [], feat)
     if cat.event_type == EventType.ACQUISITION:
         result.flags.append(Flag.ACQUIRER_SIDE)
         if cat.value_usd and feat.market_cap_usd:

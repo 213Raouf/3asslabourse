@@ -4,6 +4,8 @@
 
 poll_interval_seconds: 45
 request_timeout_seconds: 15
+# Ignore l'historique des flux : seules les nouvelles des dernières 36 h sont analysées (0 = tout).
+max_item_age_hours: 36
 user_agent: "catalyst-radar/0.1 (prototype de recherche)"
 
 feeds:

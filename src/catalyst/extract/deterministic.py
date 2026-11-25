@@ -100,6 +100,11 @@ DATELINE_RE = re.compile(
 )
 
 
+_LEADING_DATE_RE = re.compile(
+    r"^(?:[A-Z][a-z]{2,8}\.? \d{1,2}, \d{4}|\d{1,2}(?:er)? [a-zéû]{3,9}\.? \d{4})(?: \d{1,2}:\d{2}(?: ET)?)?\s*[-–—]+\s*"
+)
+
+
 def extract_company(text: str, issuer_pos: int | None) -> str | None:
     if issuer_pos is None:
         return None
@@ -118,6 +123,8 @@ def extract_company(text: str, issuer_pos: int | None) -> str | None:
             segment = segment[newline + 1 :]
     segment = re.sub(r"\([^()]*\)", " ", segment)  # (« ADF » ou la « Société »)
     segment = normalize_ws(segment).strip(" ,;:-–—\"'«»")
+    # « -- November 24, 2026 - PolyPid Ltd. » : date répétée après la ligne de date du fil
+    segment = _LEADING_DATE_RE.sub("", segment).strip(" ,;:-–—\"'«»")
     words = segment.split()
     if not words:
         return None
@@ -285,12 +292,19 @@ def choose_primary(mentions: list[MoneyMention]) -> MoneyMention | None:
     return max(candidates, key=lambda m: (m.score, -m.start))
 
 
+_FINANCING_WORDS = ("offering", "placement", "private", "prospectus", "financing", "financement")
+# « each share … will be converted into the right to receive $20.35 in cash » : prix par action sans « per share »
+_RECEIVE_PER_SHARE_RE = re.compile(r"(?:right to receive|each (?:\w+ ){0,4}share\w*[^.]{0,120}receive)\W*$")
+
+
 def choose_offer_price(mentions: list[MoneyMention]) -> MoneyMention | None:
     per_share = [m for m in mentions if m.per_share]
     for mm in per_share:
-        if any(w in mm.context for w in _OFFER_CONTEXT) and not any(
-            w in mm.context for w in ("offering", "placement", "private", "prospectus", "financing", "financement")
-        ):
+        if any(w in mm.context for w in _OFFER_CONTEXT) and not any(w in mm.context for w in _FINANCING_WORDS):
+            return mm
+    for mm in mentions:
+        before = mm.context[: max(0, len(mm.context) - 60 - len(mm.raw))]
+        if mm.value < 10_000 and _RECEIVE_PER_SHARE_RE.search(before) and not any(w in mm.context for w in _FINANCING_WORDS):
             return mm
     return None
 
@@ -388,11 +402,102 @@ DILUTION_RE = re.compile(
     r"placement prive|prise ferme|appel public a l'epargne|bons de souscription|accreditif)\b"
 )
 
+# ---------------------------------------------------------------------------
+# Texte utile : on retire le paragraphe « À propos de… » et les mentions légales
+# ---------------------------------------------------------------------------
+# Ces sections décrivent la société en général (« le premier collyre approuvé par la FDA… ») et faisaient
+# classer une simple annonce de conférences comme une « approbation réglementaire ».
+BOILERPLATE_RE = re.compile(
+    r"(?im)^[\s*•\-]{0,4}(?:about\s+\S[^\n]{0,90}|[àa]\s+propos\s+d[^\n]{0,90}|forward[- ]looking\s+(?:statements?|information)[^\n]{0,60}|"
+    r"cautionary\s+(?:note|statement)[^\n]{0,60}|safe\s+harbor[^\n]{0,60}|[ée]nonc[ée]s\s+prospectifs[^\n]{0,60}|"
+    r"mise\s+en\s+garde[^\n]{0,60}|information\s+prospective[^\n]{0,60}|media\s+contacts?|investor\s+contacts?|"
+    r"contacts?\s+(?:m[ée]dias|investisseurs))\s*:?\s*$"
+)
+
+
+def strip_boilerplate(text: str, min_pos: int = 200) -> str:
+    """Coupe le texte à la première section « À propos / Énoncés prospectifs / Contacts » (après le début)."""
+    for m in BOILERPLATE_RE.finditer(text):
+        if m.start() >= min_pos:
+            return text[: m.start()]
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Type d'événement (sur texte replié). Le TITRE est analysé d'abord, pour tous les types,
+# puis le début du communiqué seulement si le titre ne dit rien.
+# ---------------------------------------------------------------------------
+_REGULATOR = (
+    r"(?:u\.?s\.? )?(?:fda|food and drug administration|ema|european medicines agency|european commission|chmp|"
+    r"health canada|sante canada|mhra|pmda|nmpa|ansm|tga|anvisa|swissmedic)"
+)
+_APPROVAL_RES = [
+    re.compile(r"\b" + _REGULATOR + r"(?!-approv)\b[^.;:]{0,40}?\b(?:approv\w*|clear(?:s|ed|ance)|grants? (?:\w+ ){0,2}authori[sz]ation)"),
+    re.compile(r"\b(?:approv\w*|clearance|authori[sz]ation)\b[^.;:]{0,30}?\b(?:by|from|of) (?:the )?" + _REGULATOR + r"\b"),
+    re.compile(r"\b(?:approbation|autorisation|homologation)\b[^.;:]{0,30}?\b(?:de|par) (?:la |l'|le )?" + _REGULATOR + r"\b"),
+    re.compile(r"\b" + _REGULATOR + r"\b[^.;:]{0,30}?\b(?:approuve|autorise|homologue)\w*"),
+    re.compile(
+        r"\b(?:receives?|obtains?|secures?|granted|wins?) (?:\w+ ){0,3}(?:ministerial|regulatory|government|provincial|"
+        r"federal|environmental|marketing|conditional|final regulatory) (?:approval|authori[sz]ation|clearance)"
+    ),
+    re.compile(r"\b510\(k\) clearance|\bde novo (?:classification|authori[sz]ation)|\bce mark\b"),
+    # juniors minières / énergie : un permis obtenu est une vraie autorisation réglementaire
+    re.compile(
+        r"\b(?:permits? (?:granted|issued|received|approved)|receives? (?:\w+ ){0,3}permits?\b|"
+        r"environmental (?:approval|assessment certificate)|(?:mining|exploration|operating) (?:permit|licen[cs]e) (?:granted|approved|issued)|"
+        r"obtient (?:\w+ ){0,3}permis|permis (?:octroye|delivre|obtenu))"
+    ),
+]
+# Contexte qui annule une « approbation » : elle n'a pas (encore) eu lieu, ou c'est un adjectif descriptif.
+_APPROVAL_NEGATIVE_BEFORE = re.compile(
+    r"(?:subject to|pending|upon|seek\w*|expected|expects?|anticipat\w*|potential|toward|towards|prior to|"
+    r"submit\w*|filed for|file for|plans? to|if approved|in order to|sous reserve|en vue|en attente)\W+(?:\w+\W+){0,4}$"
+)
+_APPROVAL_NEGATIVE_INSIDE = re.compile(r"pathway|path to|agreement|meeting|designation|protocol|submission|application|filing|accept")
+_ANNOUNCEMENT_HINT = re.compile(
+    r"\b(?:today|announc\w*|has received|has been granted|has granted|received|aujourd'hui|annonce\w*|a recu|a obtenu)\b"
+)
+
+
+def _find_approval(scope: str, require_announcement: bool) -> str | None:
+    sentences = re.split(r"(?<=[.;!?])\s+", scope) if require_announcement else [scope]
+    for sentence in sentences:
+        if require_announcement and not _ANNOUNCEMENT_HINT.search(sentence):
+            continue
+        for regex in _APPROVAL_RES:
+            for m in regex.finditer(sentence):
+                before = sentence[max(0, m.start() - 60) : m.start()]
+                if _APPROVAL_NEGATIVE_BEFORE.search(before) or _APPROVAL_NEGATIVE_INSIDE.search(m.group(0)):
+                    continue
+                return m.group(0)
+    return None
+
+
+_REGULATOR_MENTION_RE = re.compile(r"\b" + _REGULATOR + r"\b")
+
 EVENT_PATTERNS: list[tuple[EventType, re.Pattern[str]]] = [
     (EventType.FINANCING, re.compile(
         r"\b(?:bought deal|private placement|public offering|prospectus offering|brokered (?:private )?placement|"
         r"non-brokered|flow-through|announces? (?:a )?(?:\$\S+ )?(?:equity )?financing|closes? (?:\S+ )?financing|"
-        r"placement prive|prise ferme|appel public|financement (?:par|de|d'un))\b")),
+        r"pricing of (?:\w+ ){0,3}offering|registered direct offering|placement prive|prise ferme|appel public|"
+        r"financement (?:par|de|d'un))\b")),
+    # Un TIERS (fonds activiste, actionnaire) écrit au conseil : c'est une opinion, pas une décision de la société.
+    (EventType.ACTIVISM, re.compile(
+        r"(?:\b(?:capital|partners|management|advisors|investors?|fund|llc|lp|stockholders?|shareholders?|group) "
+        r"(?:\w+ ){0,2}(?:calls? (?:on|for|upon)|urges?|demands?|sends?|issues?|delivers?|releases?|files?) "
+        r"(?:\w+ ){0,3}(?:letter|presentation|strategic review|sale|spin|board|changes?|proxy|nominees?|review)|"
+        r"\bopen letter\b|\bletter to (?:the )?(?:board|shareholders|stockholders|ceo)\b|\bproxy (?:fight|contest|campaign)\b|"
+        r"\bnominat\w* (?:\w+ ){0,3}(?:director (?:candidates|nominees)|nominees)\b|\bactivist\b|\bdissident\b|"
+        r"\bi am writing (?:to you )?(?:as|on behalf of) (?:a |the )?(?:\w+ )?(?:stockholder|shareholder|holder)|"
+        r"\blettre ouverte\b|\bactionnaire activiste\b)")),
+    # Vote ou formalité sur un deal DÉJÀ annoncé : rien de neuf pour le prix.
+    (EventType.SHAREHOLDER_VOTE, re.compile(
+        r"\b(?:(?:stockholders?|shareholders?|unitholders?|securityholders?) (?:\w+ ){0,2}(?:approve|approves|approved|vote|votes|voted|"
+        r"adopt|adopts|adopted|overwhelmingly)|(?:announces? )?(?:voting )?results of (?:\w+ ){0,3}meeting|voting results|"
+        r"special meeting of (?:stockholders|shareholders)|(?:receives?|obtains?|secures?) (?:final )?(?:shareholder|stockholder) approval|"
+        r"court approval (?:of|for) (?:the |its )?(?:plan of )?(?:arrangement|merger|transaction)|"
+        r"final order|interim order|approbation des (?:actionnaires|porteurs)|actionnaires (?:approuvent|ont approuve)|"
+        r"resultats? (?:du|des) vote)\b")),
     (EventType.TAKEOVER_TARGET, re.compile(
         r"\b(?:to be acquired by|agrees? to be acquired|agreement to be acquired|announces? (?:its )?sale to|"
         r"receives? (?:an? )?(?:unsolicited |non-binding |revised )?(?:acquisition )?(?:proposal|offer)|"
@@ -401,6 +506,20 @@ EVENT_PATTERNS: list[tuple[EventType, re.Pattern[str]]] = [
     (EventType.MERGER, re.compile(
         r"\b(?:merger of equals|business combination|to merge with|merger agreement|plan of merger|"
         r"fusion|regroupement d'entreprises)\b")),
+    (EventType.REGULATORY_MILESTONE, re.compile(
+        r"\b(?:fast track|breakthrough (?:therapy|device) designation|orphan (?:drug )?designation|rare pediatric disease|"
+        r"priority review|pdufa|accepts? (?:\w+ ){0,3}(?:nda|bla|maa|snda|sbla|filing|submission|application)|"
+        r"(?:nda|bla|maa|ind|cta) (?:accepted|acceptance|clearance|cleared|submission|filing)|clears? (?:the |its )?ind|"
+        r"end-of-phase|type [abc] meeting|special protocol assessment|approval pathway|regulatory pathway|"
+        r"agreement (?:with the \w+ )?on (?:the )?(?:\w+ ){0,3}(?:design|protocol|pathway)|complete response letter|"
+        r"clinical hold|refusal to file|submits? (?:\w+ ){0,3}(?:nda|bla|maa|application)|designation (?:de )?medicament orphelin)\b")),
+    # Opérations sans effet économique direct (ou négatif : regroupement d'actions).
+    (EventType.CORPORATE_ACTION, re.compile(
+        r"\b(?:reverse (?:stock |share )?split|share consolidation|stock split|consolidation of (?:its )?(?:common )?shares|"
+        r"changes? (?:its )?(?:corporate )?name|name change|(?:ticker|trading) symbol change|"
+        r"to (?:participate|present|speak) (?:in|at)|investor conferences?|healthcare conferences?|fireside chat|"
+        r"annual general meeting|notice of (?:annual|special) meeting|declares? (?:\w+ ){0,3}dividend|"
+        r"regroupement (?:des |d')actions|changement de (?:nom|denomination)|participera|conferences? (?:d')?investisseurs)\b")),
     (EventType.ACQUISITION, re.compile(
         r"\b(?:to acquire|acquires?|acquisition of|completes? (?:the )?acquisition|agreement to acquire|"
         r"acquiert|acquerir|acquisition de|fait l'acquisition|conclut l'acquisition)\b")),
@@ -408,9 +527,6 @@ EVENT_PATTERNS: list[tuple[EventType, re.Pattern[str]]] = [
         r"\b(?:contracts?|awarded|awards?|purchase orders?|orders? (?:valued|worth|totall?ing|for)|"
         r"selected (?:by|as|to)|supply agreement|contrats?|commandes?|octroi|s'est vu (?:octroyer|attribuer)|"
         r"remporte|decroche)\b")),
-    (EventType.REGULATORY_APPROVAL, re.compile(
-        r"\b(?:approval|approves?|approved|clearance|cleared|authori[sz]ation|fda|health canada|"
-        r"permits? (?:granted|issued|received)|approbation|homologation|autorisation|sante canada)\b")),
     (EventType.STRATEGIC_REVIEW, re.compile(
         r"\b(?:strategic (?:review|alternatives)|exploring (?:a )?(?:potential )?sale|examen strategique|"
         r"options strategiques|processus d'examen)\b")),
@@ -420,18 +536,38 @@ EVENT_PATTERNS: list[tuple[EventType, re.Pattern[str]]] = [
         r"trimestriels|annuels)|(?:premier|deuxieme|troisieme|quatrieme) trimestre)\b")),
 ]  # fmt: skip
 
+# Ordre de priorité : les approbations strictes passent juste après les fusions, avant les étapes réglementaires.
+_APPROVAL_SLOT = [e for e, _ in EVENT_PATTERNS].index(EventType.REGULATORY_MILESTONE)
+
+_ACQUIRE_OBJECT_RE = re.compile(r"\b(?:to acquire|agrees? to acquire|will acquire|acquires|agreement to acquire)\s+(?P<target>[a-z0-9][a-z0-9&.\-]{2,40})")
+
 # Avec une offre « $X par action » ou « to acquire all … shares of <émetteur> », l'émetteur est la cible.
 _ACQUIRE_ALL_RE = re.compile(
     r"acquire all of the (?:issued and )?outstanding (?:common |class [ab] )?shares of\s+(?P<target>[^,(.]{2,80})"
 )
 
 
+def _classify_scope(scope: str, *, is_title: bool) -> tuple[EventType, list[str]] | None:
+    for i, (event_type, pattern) in enumerate(EVENT_PATTERNS):
+        if i == _APPROVAL_SLOT:
+            hit = _find_approval(scope, require_announcement=not is_title)
+            if hit:
+                return EventType.REGULATORY_APPROVAL, [hit]
+        m = pattern.search(scope)
+        if m:
+            return event_type, [m.group(0)]
+    if is_title:
+        m = _REGULATOR_MENTION_RE.search(scope)
+        if m:  # le titre parle d'un régulateur sans annoncer d'approbation : c'est une étape, pas une approbation
+            return EventType.REGULATORY_MILESTONE, [m.group(0)]
+    return None
+
+
 def classify_event(title_folded: str, lead_folded: str) -> tuple[EventType, list[str]]:
-    for scope in (title_folded, lead_folded):
-        for event_type, pattern in EVENT_PATTERNS:
-            m = pattern.search(scope)
-            if m:
-                return event_type, [m.group(0)]
+    for scope, is_title in ((title_folded, True), (lead_folded, False)):
+        found = _classify_scope(scope, is_title=is_title)
+        if found:
+            return found
     return EventType.OTHER, []
 
 
@@ -494,13 +630,16 @@ class DeterministicParse:
 
 
 LEAD_CHARS = 2500
+# Événements pour lesquels un prix « par action » est un prix offert aux actionnaires
+OFFER_EVENTS = (EventType.TAKEOVER_TARGET, EventType.MERGER, EventType.SHAREHOLDER_VOTE)
 
 
 def parse(news: NewsItem) -> DeterministicParse:
     text = news.text
     title_len = len(news.title)
     folded_title = fold(news.title)
-    folded_lead = fold(text[:LEAD_CHARS])
+    # Fermeté, dilution et type d'événement : uniquement sur le corps utile (sans « À propos » ni mentions légales)
+    folded_lead = fold(strip_boilerplate(text)[:LEAD_CHARS])
     result = DeterministicParse()
 
     groups = find_listing_groups(text)
@@ -519,6 +658,9 @@ def parse(news: NewsItem) -> DeterministicParse:
     score_mentions(result.money, len(text), title_len)
     result.primary_money = choose_primary(result.money)
     result.offer_price = choose_offer_price(result.money)
+    if result.offer_price is not None and result.primary_money is result.offer_price:
+        # un prix PAR ACTION n'est pas la valeur du deal
+        result.primary_money = choose_primary([m for m in result.money if m is not result.offer_price])
 
     pub = news.t_published
     near = folded_lead
@@ -540,6 +682,16 @@ def parse(news: NewsItem) -> DeterministicParse:
             result.event_hits.append(m.group(0)[:60])
     if result.event_type == EventType.ACQUISITION and result.offer_price is not None and "to be acquired" in folded_lead:
         result.event_type = EventType.TAKEOVER_TARGET
+    # « Sanofi to Acquire Insmed » publié sur la fiche d'Insmed (NASDAQ: INSM) : l'émetteur suivi est la CIBLE.
+    if result.event_type == EventType.ACQUISITION and result.offer_price is not None and result.issuer_listings:
+        m = _ACQUIRE_OBJECT_RE.search(folded_title) or _ACQUIRE_OBJECT_RE.search(folded_lead)
+        if m:
+            target = m.group("target")
+            symbol = result.issuer_listings[0].symbol.split(".")[0].lower()
+            company_last = fold(result.company).split()[-1] if result.company else ""
+            if (len(symbol) >= 3 and target.startswith(symbol)) or (len(company_last) >= 4 and target.startswith(company_last)):
+                result.event_type = EventType.TAKEOVER_TARGET
+                result.event_hits.append(m.group(0)[:60])
     return result
 
 
@@ -547,7 +699,7 @@ def rules_extraction(det: DeterministicParse, priority: list[str]) -> Extraction
     """Construit une Extraction complète à partir des seules règles (mode « rules », 0 $)."""
     listing = choose_listing(det.issuer_listings, priority)
     primary = det.primary_money
-    offer = det.offer_price if det.event_type in (EventType.TAKEOVER_TARGET, EventType.MERGER) else None
+    offer = det.offer_price if det.event_type in OFFER_EVENTS else None
     if det.event_type == EventType.TAKEOVER_TARGET and offer is None:
         offer = det.offer_price
     confidence = 0.4 + (0.2 if det.event_hits else 0) + (0.2 if listing else 0) + (0.1 if primary else 0)

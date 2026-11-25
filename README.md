@@ -43,7 +43,7 @@ python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 ```
 
-Optionnel, pour l'extracteur Claude :
+Optionnel, pour l'analyste IA (Gemini et/ou Claude) et l'extracteur Claude :
 
 ```bash
 .venv/bin/pip install -e ".[llm]"
@@ -80,14 +80,70 @@ Copie `.env.example` en `.env` et renseigne au minimum `DISCORD_WEBHOOK_URL`
 
 ## Lire une alerte
 
+Chaque alerte commence par un **verdict en une ligne** (🟢 À REGARDER MAINTENANT · 🟠 À SURVEILLER) puis
+**les 4 feux, à lire dans l'ordre** :
+
+1. **Capitalisation** : sous 300 M$, une seule nouvelle peut faire bouger le titre de plusieurs dizaines de % ; au-dessus de 10 G$, presque jamais.
+2. **Halt** : « EN COURS (T1 = nouvelle en attente) » = la bourse a gelé le titre pour diffuser la nouvelle. Signal fort sur une petite cap.
+3. **Réaction** : variation depuis la publication (en % et en ATR) et volume relatif. Sous 1× la normale quelques minutes après : le marché s'en désintéresse.
+4. **Liquidité** : volume quotidien moyen en $ (peut-on entrer et sortir sans bouger le prix ?).
+
 | Niveau | Signification | Notifié |
 |---|---|---|
-| **A** 🟢 | matériel + validé en chiffres + **frais** + activité confirmée (**halt** ou RVOL ≥ 3×) + liquidité suffisante + aucun drapeau grave | oui |
-| **B** 🟠 | matériel, mais une donnée manque, est retardée ou non confirmée ; la section « Pourquoi pas niveau A » dit laquelle | oui (réglable : `notifier.min_tier`) |
+| **A** 🟢 | nouvelle grosse pour la taille de la société + **fraîche** + réaction confirmée (**halt** ou RVOL ≥ 3×) + liquidité suffisante + aucune donnée critique douteuse. Validation chiffrée exigée, sauf pour les approbations réglementaires (`tiers.a_without_monetary_model`) | oui |
+| **B** 🟠 | matériel, mais une condition manque ; la section « Pourquoi pas niveau A » dit laquelle | oui (réglable : `notifier.min_tier`) |
 | **C** ⚪ | journalisé seulement — sert à mesurer les opportunités manquées | non |
 
-Les drapeaux ⛔ (ticker douteux, montant introuvable dans le texte, prix ou capitalisation manquants)
-interdisent le niveau A. Le second message contient le prompt Grok : appui long › Copier sur mobile.
+Messages envoyés pour une alerte :
+
+| Message | Contenu |
+|---|---|
+| 1. Alerte | verdict, 4 feux, catalyseur, taille de la nouvelle, prix, plan paper trading |
+| 2. Prompt Grok | vérification sociale sur X (appui long › Copier sur mobile) |
+| 3. **Analyse IA** (1 à 3 min) | un workflow de 3 agents (voir ci-dessous) explique : **le signe, comment l'interpréter, comment ce type de cas est géré par les traders, les pièges, ce qui invaliderait la lecture**. Son avis est affiché à côté du niveau du bot, **il ne le modifie jamais** (le score reste déterministe et rejouable) |
+| 🔁 Suivi | alerte reçue hors séance : nouveau message 6 min après l'ouverture ; alerte pendant un halt : 5 min après la reprise (même en après-marché) |
+| ⏸ Pré-alerte halt | halt US « nouvelle en attente » (T1, T2, T12, H10) sur une société < 300 M$ : souvent quelques minutes **avant** le communiqué |
+
+### L'analyste IA : 3 agents plutôt qu'une requête
+
+```
+dossier (code, 0 appel IA) ─► ① FILTRE ─► ② CHERCHEUR ─► ③ ANALYSTE ─► message Discord
+  autonomie financière,        écarte le     recherche web    synthèse structurée
+  historique, presse           bruit (1 appel) sourcée         (signe, pièges, gestion…)
+```
+
+- **Dossier** (collecté par du code, sans quota IA) : trésorerie, dette et **autonomie calculée en mois** (une biotech avec 6 mois de cash va probablement émettre des actions), annonces précédentes de la société dans la base, titres de presse.
+- **① Filtre** (modèle léger) : sépare le signal du bruit et formule ≤ 3 questions. Si c'est du bruit, le workflow s'arrête là (1 appel au lieu de 2-3) et envoie un court « 🧹 Filtre IA ». **Les alertes de niveau A ne sont jamais coupées.**
+- **② Chercheur** : recherche web sourcée, **seulement si un fournisseur la propose** (Claude : oui ; Gemini : option payante, voir ci-dessous). Séparé de l'analyste car recherche web et sortie JSON stricte ne se combinent pas de façon fiable.
+- **③ Analyste** : lit tout et rend l'analyse. Sans recherche web, il le dit et liste ce que **vous** devez vérifier vous-même.
+- Chaque étape a son repli : si le fournisseur principal tombe (quota, panne), le suivant prend le relais ; si le filtre échoue, l'analyse continue sans lui ; si tout échoue, l'alerte (déjà envoyée) n'est pas affectée.
+
+**Fournisseurs** (`analyst.providers` dans `config/settings.yaml`, le premier utilisable est le principal) :
+
+| | Clé dans `.env` | Recherche web | Remarques |
+|---|---|---|---|
+| **Gemini** | `GEMINI_API_KEY` ([AI Studio](https://aistudio.google.com/api-keys)) | non sur le plan gratuit (`gemini.google_search: true` avec la facturation) | plan gratuit : limites par minute **et** par jour, par modèle |
+| **Claude** | `ANTHROPIC_API_KEY` | oui | secours ou principal |
+
+**Limites de débit (plan gratuit Gemini)** : une limite par minute ne fait jamais planter le bot.
+1. **Cadence proactive** : `gemini.requests_per_minute` (5 par défaut, à ajuster d'après [aistudio.google.com/rate-limit](https://aistudio.google.com/rate-limit)) : les appels sont espacés pour rester sous la limite ; un 429 réduit la cadence de moitié, elle remonte ensuite.
+2. **Attente et nouvelle tentative** sur 429 / 503 / délai dépassé / erreur réseau : on attend le `retryDelay` indiqué par le serveur (sinon backoff exponentiel + jitter), 4 essais maximum, attente maximale 90 s par essai et 300 s au total (`analyst.retry`). L'attente est partagée : les appels en file patientent aussi.
+3. **Quota du jour épuisé** : inutile d'attendre. Gemini est mis de côté jusqu'à minuit (heure du Pacifique) et Claude, s'il est configuré, prend le relais.
+4. **Clé invalide ou requête incorrecte** : une seule tentative, jamais de répétition.
+5. File d'attente plafonnée (`analyst.max_pending`) ; le retry intégré du SDK est désactivé pour ne pas se cumuler avec le nôtre.
+
+Vérifier la configuration avec un appel minimal par modèle (quota quasi nul) :
+
+```bash
+.venv/bin/catalyst ai-check
+```
+
+`--no-ai` coupe tout l'analyste. Sans aucune clé, le bot tourne normalement et l'indique au démarrage.
+
+Types d'événements distingués (le **titre** est lu en premier ; le paragraphe « À propos » et les mentions légales
+sont ignorés) : approbation réglementaire réelle ≠ étape réglementaire (désignation, accord sur un protocole,
+« subject to FDA approval ») ≠ vote d'actionnaires sur un deal connu ≠ opération sur le capital (regroupement d'actions,
+conférences) ≠ lettre d'activiste. Pour les événements sans montant (approbation, vote…), aucun « montant » n'est affiché.
 
 ## La boucle de calibration (semaines 3-4)
 
@@ -126,7 +182,8 @@ Précision de l'extraction champ par champ sur le golden set (ajouter `--llm` po
 | `config/sector_margins.yaml` | marges supposées par secteur (hypothèse grossière, affichée dans l'alerte) |
 | `config/settings.yaml` | extracteur (`rules` / `anthropic` / `ollama`), notification, délais de cotation, taux de change de repli |
 
-Coûts : en mode `rules` (défaut), tout est gratuit. `anthropic` utilise `claude-haiku-5-5` (modèle léger,
+Coûts : en mode `rules` (défaut), l'extraction est gratuite. L'analyste IA n'est appelé que pour les alertes A/B envoyées : gratuit sur le plan gratuit de Gemini (dans ses limites),
+de l'ordre de quelques dizaines de centimes par alerte avec Claude Opus et recherche web. `anthropic` utilise `claude-haiku-5-5` (modèle léger,
 de l'ordre de 0,0005 $ par communiqué filtré) ; `ollama` utilise un modèle local gratuit.
 
 ## Limites connues (à lire avant de faire confiance aux alertes)
@@ -149,11 +206,12 @@ src/catalyst/
   extract/              regex (deterministic), LLM (llm), validateur, évaluation du golden set
   market/               yfinance, fournisseur statique, taux de change, halts
   quant/                ATR, RVOL, mesures pré-annonce, matérialité, priced-in, score A/B/C
-  notify/               Discord, prompt Grok, mise en forme française
+  notify/               Discord (verdict + 4 feux, suivi, pré-alerte halt), prompt Grok, mise en forme française
+  analyst/              workflow IA à 3 agents (filtre, chercheur, analyste) ; backends Gemini et Claude ; gateway (limites de débit, retries) ; dossier de données
   outcomes/             suivi des résultats, rapport
   backtest/             rejeu des seuils
   pipeline.py, cli.py   orchestrateur et ligne de commande
-tests/                  56 tests hors-ligne (+ fixtures/golden)
+tests/                  127 tests hors-ligne (+ fixtures/golden)
 examples/               communiqué et données de marché fictifs pour la démo
 ```
 

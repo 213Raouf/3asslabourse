@@ -93,7 +93,9 @@ class YFinanceProvider:
                     interval="1m",
                     auto_adjust=False,
                     actions=False,
-                    prepost=False,
+                    # Pré-marché (4 h – 9 h 30) et après-marché (16 h – 20 h) inclus : sinon le bot est aveugle
+                    # aux nouvelles publiées hors séance (COGT à 9 h 27, AMGN / MG après 16 h).
+                    prepost=True,
                 )
             )
         except Exception as exc:

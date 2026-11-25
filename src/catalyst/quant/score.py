@@ -11,6 +11,7 @@ import math
 
 from catalyst.config import PaperConfig, SectorMargins, Thresholds
 from catalyst.models import (
+    FLAG_LABELS_FR,
     SEVERE_FLAGS,
     Catalyst,
     Flag,
@@ -24,6 +25,11 @@ from catalyst.models import (
 from catalyst.quant.materiality import compute_materiality
 from catalyst.quant.priced_in import classify_priced_in
 
+_PRICED_IN_REASONS = {
+    PricedIn.PARTIAL: "le titre a déjà en partie réagi depuis la publication",
+    PricedIn.PRICED_IN: "le titre a déjà fait l'essentiel du mouvement (ou cote déjà au prix d'offre)",
+    PricedIn.UNKNOWN: "impossible de mesurer la réaction depuis la publication",
+}
 _FRESHNESS = {PricedIn.FRESH: 1.0, PricedIn.PARTIAL: 0.6, PricedIn.UNKNOWN: 0.7, PricedIn.PRICED_IN: 0.1}
 
 
@@ -57,7 +63,7 @@ def score_event(
 ) -> ScoreResult:
     mat = compute_materiality(cat, feat, th.materiality, margins)
     spread = mat.components.get("spread_remaining")
-    priced_in = classify_priced_in(feat, th.priced_in, mat.expected_move_pct, spread)
+    priced_in = classify_priced_in(feat, th.priced_in, mat.expected_move_pct, spread, cat.event_type)
 
     activity = feat.halt.status == HaltStatus.HALTED or (feat.rvol is not None and feat.rvol >= th.rvol.high)
     exchange = cat.listing.exchange if cat.listing else "OTC"
@@ -88,26 +94,32 @@ def score_event(
 
     severe = sorted(SEVERE_FLAGS.intersection(result.flags))
     t = th.tiers
+    model_ok = mat.has_monetary_model or cat.event_type in t.a_without_monetary_model
     reasons: list[str] = []
     if mat.score < t.a_min_materiality:
-        reasons.append(f"matérialité {mat.score:.2f} < {t.a_min_materiality:.2f}")
-    if not mat.has_monetary_model:
-        reasons.append("pas de validation chiffrée")
+        reasons.append(
+            f"nouvelle pas assez grosse pour cette société (matérialité {mat.score:.2f} < {t.a_min_materiality:.2f})".replace(".", ",")
+        )
+    if not model_ok:
+        reasons.append("aucun montant à confronter à la taille de la société (type d'événement sans modèle chiffré)")
     if priced_in != PricedIn.FRESH:
-        reasons.append(f"priced-in : {priced_in.value}")
+        # « déjà intégré » est LA raison principale quand elle s'applique : elle passe en tête
+        reasons.insert(0 if priced_in == PricedIn.PRICED_IN else len(reasons), _PRICED_IN_REASONS[priced_in])
     if not activity:
-        if feat.rvol is None:
-            reasons.append("activité non confirmée (pas de halt confirmé, RVOL indisponible)")
+        if feat.session_state in ("PRE", "POST", "CLOSED"):
+            reasons.append("marché fermé : la réaction (volume, variation) ne peut pas encore être confirmée")
+        elif feat.rvol is None:
+            reasons.append("réaction non confirmée (pas de halt, volume relatif indisponible)")
         else:
-            reasons.append(f"activité non confirmée (pas de halt confirmé, RVOL {feat.rvol:.1f}× < {th.rvol.high:.0f}×)")
+            reasons.append(f"réaction non confirmée : volume {feat.rvol:.1f}× la normale (< {th.rvol.high:.0f}×), pas de halt")
     if liquidity_ok is not True:
-        reasons.append("liquidité insuffisante" if liquidity_ok is False else "liquidité inconnue")
+        reasons.append("titre trop peu échangé pour entrer/sortir proprement" if liquidity_ok is False else "liquidité inconnue")
     if severe:
-        reasons.append("drapeaux graves : " + ", ".join(severe))
+        reasons.append("donnée critique douteuse : " + ", ".join(FLAG_LABELS_FR.get(f, f) for f in severe))
 
     if (
         mat.score >= t.a_min_materiality
-        and mat.has_monetary_model
+        and model_ok
         and priced_in == PricedIn.FRESH
         and activity
         and liquidity_ok is True

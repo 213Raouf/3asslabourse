@@ -10,8 +10,8 @@ from datetime import datetime, timedelta
 
 from catalyst.models import Bar, Flag, HaltInfo, HaltStatus, MarketData, MarketFeatures
 from catalyst.quant.atr import wilder_atr
-from catalyst.quant.rvol import compute_rvol
-from catalyst.timeutil import et_date, session_close_dt, session_state
+from catalyst.quant.rvol import compute_extended, compute_rvol
+from catalyst.timeutil import SESSION_MINUTES, et_date, minutes_since_open, session_close_dt, session_state
 
 ONE_MINUTE = timedelta(minutes=1)
 
@@ -56,6 +56,7 @@ def build_features(
     atr_period: int = 14,
     rvol_min_minutes: float = 5,
     rvol_min_sessions: int = 3,
+    ext_min_dollar_volume: float = 250_000,
 ) -> MarketFeatures:
     f = MarketFeatures(
         symbol=md.symbol,
@@ -115,6 +116,17 @@ def build_features(
     if daily_pre:
         f.high_52w = max(b.h for b in daily_pre[-252:])
 
+    # Hors séance : le dernier prix utile est celui du pré/post-marché, pas la clôture de la veille
+    f.session_state, f.minutes_since_open = session_state(now)
+    ext_rvol, ext_dollars = None, 0.0
+    if f.session_state in ("PRE", "POST") and intraday:
+        f.ext_price, f.ext_volume, ext_rvol, ext_dollars = compute_extended(
+            intraday, now - timedelta(minutes=md.delay_minutes), f.session_state, min_sessions=rvol_min_sessions
+        )
+        if f.ext_price is not None:
+            f.last_price = f.ext_price
+            f.add_flag(Flag.EXTENDED_HOURS)
+
     # Cours de référence et mouvement depuis la publication
     f.ref_price, f.ref_time, f.ref_method = reference_price(intraday, daily_pre, t_ref)
     if f.ref_method == "PREV_CLOSE":
@@ -129,7 +141,6 @@ def build_features(
         f.pct_from_52w_high = f.last_price / f.high_52w - 1
 
     # Séance, fraîcheur de la cotation, RVOL
-    f.session_state, f.minutes_since_open = session_state(now)
     if f.session_state != "OPEN":
         f.add_flag(Flag.OUTSIDE_SESSION)
     elif md.quote_time is not None:
@@ -137,14 +148,20 @@ def build_features(
         if staleness > 15:
             f.add_flag(Flag.STALE_QUOTE)
     if halt.status != HaltStatus.HALTED:
-        f.rvol, f.rvol_method = compute_rvol(
-            intraday,
-            now,
-            f.adv20_shares,
-            delay_minutes=md.delay_minutes,
-            min_minutes=rvol_min_minutes,
-            min_sessions=rvol_min_sessions,
-        )
-        if f.rvol_method == "DEFAULT_CURVE":
-            f.add_flag(Flag.RVOL_DEFAULT_CURVE)
+        if f.session_state == "OPEN":
+            # RVOL de séance : uniquement les barres de la séance régulière (le pré-marché fausserait la comparaison)
+            regular = [b for b in intraday if 0 <= minutes_since_open(b.t) < SESSION_MINUTES]
+            f.rvol, f.rvol_method = compute_rvol(
+                regular,
+                now,
+                f.adv20_shares,
+                delay_minutes=md.delay_minutes,
+                min_minutes=rvol_min_minutes,
+                min_sessions=rvol_min_sessions,
+            )
+            if f.rvol_method == "DEFAULT_CURVE":
+                f.add_flag(Flag.RVOL_DEFAULT_CURVE)
+        elif ext_rvol is not None and ext_dollars >= ext_min_dollar_volume:
+            # Pré/post-marché : volume comparé à la même fenêtre des séances précédentes, s'il y a assez de $ échangés
+            f.rvol, f.rvol_method = ext_rvol, f"EXT_{f.session_state}"
     return f

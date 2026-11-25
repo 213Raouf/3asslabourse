@@ -125,7 +125,7 @@ def test_tier_a_when_halted_and_fresh(cfg):
 def test_tier_b_without_activity_and_reasons(cfg):
     s = score_event(contract(), features(), cfg.thresholds, cfg.margins, cfg.settings.paper)
     assert s.tier == Tier.B
-    assert any("activité non confirmée" in r for r in s.reasons)
+    assert any("réaction non confirmée" in r for r in s.reasons)
 
 
 def test_tier_a_with_high_rvol(cfg):
@@ -143,17 +143,44 @@ def test_severe_flag_and_low_liquidity_block_a(cfg):
     f = features(halt=HALTED)
     uncertain = contract(flags=[Flag.TICKER_UNCERTAIN])
     s = score_event(uncertain, f, cfg.thresholds, cfg.margins, cfg.settings.paper)
-    assert s.tier == Tier.B and any("drapeaux graves" in r for r in s.reasons)
+    assert s.tier == Tier.B and any("donnée critique douteuse" in r for r in s.reasons)
     illiquid = features(make_market_data(daily_volume=1_000), halt=HALTED)
     s = score_event(contract(), illiquid, cfg.thresholds, cfg.margins, cfg.settings.paper)
     assert s.tier == Tier.C and Flag.LIQUIDITY_LOW in s.flags
 
 
 def test_no_monetary_model_is_capped_at_b(cfg):
-    approval = contract(event_type=EventType.REGULATORY_APPROVAL, monetary_value=None, value_usd=None)
-    cfg.thresholds.materiality.event_priors[EventType.REGULATORY_APPROVAL] = 0.95
-    s = score_event(approval, features(halt=HALTED), cfg.thresholds, cfg.margins, cfg.settings.paper)
+    review = contract(event_type=EventType.STRATEGIC_REVIEW, monetary_value=None, value_usd=None)
+    cfg.thresholds.materiality.event_priors[EventType.STRATEGIC_REVIEW] = 0.95
+    s = score_event(review, features(halt=HALTED), cfg.thresholds, cfg.margins, cfg.settings.paper)
     assert s.tier == Tier.B and Flag.NO_MONETARY_MODEL in s.flags
+
+
+def test_approval_on_halted_small_cap_reaches_a(cfg):
+    """Cas PYPD : approbation FDA + halt T1 + petite cap sans revenus = niveau A, même sans montant ni variation."""
+    approval = contract(event_type=EventType.REGULATORY_APPROVAL, monetary_value=None, value_usd=None)
+    f = features(make_market_data(market_cap=160e6, revenue=None), halt=HALTED)
+    s = score_event(approval, f, cfg.thresholds, cfg.margins, cfg.settings.paper)
+    assert Flag.PRE_REVENUE in s.flags and s.materiality >= 0.6
+    assert s.tier == Tier.A and s.priced_in == PricedIn.FRESH
+
+
+def test_mega_cap_approval_is_scaled_down(cfg):
+    """Cas AMGN : la même nouvelle sur une méga-cap ne fait presque rien bouger."""
+    approval = contract(event_type=EventType.REGULATORY_APPROVAL, monetary_value=None, value_usd=None)
+    f = features(make_market_data(market_cap=300e9, revenue=30e9, currency="USD"), halt=HALTED)
+    s = score_event(approval, f, cfg.thresholds, cfg.margins, cfg.settings.paper)
+    assert Flag.LARGE_CAP in s.flags and s.tier == Tier.C
+
+
+def test_shareholder_vote_on_known_deal_is_priced_in(cfg):
+    """Cas MG : vote sur un rachat à 20,35 $ alors que le titre cote 20,26 $ : arbitrage terminé."""
+    f = features(make_market_data(base=20.26, daily_range=0.2, currency="USD"))
+    vote = contract(event_type=EventType.SHAREHOLDER_VOTE, monetary_value=None, value_usd=None,
+                    offer_price_per_share=20.35, offer_currency="USD", offer_price_quote_ccy=20.35)
+    s = score_event(vote, f, cfg.thresholds, cfg.margins, cfg.settings.paper)
+    assert s.components["spread_remaining"] == pytest.approx(20.35 / 20.26 - 1)
+    assert s.priced_in == PricedIn.PRICED_IN and s.tier == Tier.C
 
 
 def test_financing_is_never_alerted(cfg):

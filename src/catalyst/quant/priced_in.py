@@ -7,7 +7,7 @@ qu'avec un seuil fixe de +10 % depuis l'ouverture.
 from __future__ import annotations
 
 from catalyst.config import PricedInConfig
-from catalyst.models import HaltStatus, MarketFeatures, PricedIn
+from catalyst.models import EventType, HaltStatus, MarketFeatures, PricedIn
 
 
 def classify_priced_in(
@@ -15,6 +15,7 @@ def classify_priced_in(
     cfg: PricedInConfig,
     expected_move_pct: float | None = None,
     spread_remaining: float | None = None,
+    event_type: EventType | None = None,
 ) -> PricedIn:
     if feat.halt.status == HaltStatus.HALTED:
         return PricedIn.FRESH  # cours figé au dernier prix avant l'arrêt
@@ -25,7 +26,7 @@ def classify_priced_in(
             return PricedIn.PRICED_IN
     if feat.move_atr is None:
         return PricedIn.UNKNOWN
-    if feat.move_atr >= cfg.priced_in_min_atr:
+    if feat.move_atr >= cfg.priced_in_atr_for(event_type):
         return PricedIn.PRICED_IN
     if feat.move_atr < cfg.fresh_max_atr:
         return PricedIn.FRESH

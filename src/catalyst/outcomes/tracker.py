@@ -15,7 +15,17 @@ from datetime import datetime, timedelta
 from catalyst.market.base import MarketDataProvider
 from catalyst.models import Bar, MarketData
 from catalyst.store.db import Database
-from catalyst.timeutil import et_date, is_weekday, iso, next_weekday, parse_iso, session_close_dt, utcnow
+from catalyst.timeutil import (
+    et_date,
+    is_weekday,
+    iso,
+    next_weekday,
+    parse_iso,
+    session_close_dt,
+    session_open_dt,
+    session_state,
+    utcnow,
+)
 
 log = logging.getLogger(__name__)
 
@@ -32,8 +42,15 @@ def _session_date(entry: datetime):  # noqa: ANN202
     return d
 
 
+OPEN_HORIZON = "open15m"  # signal hors séance : prix 15 min après l'ouverture de la séance suivante
+
+
 def outcome_targets(entry: datetime, horizons: list[str]) -> list[tuple[str, datetime]]:
     targets: list[tuple[str, datetime]] = []
+    state, _ = session_state(entry)
+    if state != "OPEN":
+        # Hors séance, « +15 min » mesure un titre fermé (0 %) : la vraie réaction se lit à l'ouverture suivante.
+        targets.append((OPEN_HORIZON, session_open_dt(_session_date(entry)) + timedelta(minutes=15)))
     for h in horizons:
         if h.endswith("m") and h[:-1].isdigit():
             targets.append((h, entry + timedelta(minutes=int(h[:-1]))))

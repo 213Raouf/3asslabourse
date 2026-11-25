@@ -64,8 +64,14 @@ Rules:
   TAKEOVER_TARGET: the issuer is being acquired, receives an offer, or agrees to be acquired.
   ACQUISITION: the issuer buys another company or assets.
   MERGER: business combination where neither party is clearly the target.
-  STRATEGIC_REVIEW: the issuer explores strategic alternatives or a sale.
-  REGULATORY_APPROVAL: approval, clearance, permit or authorization.
+  STRATEGIC_REVIEW: the issuer's own board announces it explores strategic alternatives or a sale.
+  REGULATORY_APPROVAL: a regulator (FDA, EMA, Health Canada, ...) has granted approval, clearance, a permit or a
+    marketing authorization to the issuer, announced in this release. Not "subject to approval", not a pathway.
+  REGULATORY_MILESTONE: a regulatory step that is not an approval (designation, accepted filing, PDUFA date,
+    agreement on a trial design, complete response letter, clinical hold).
+  SHAREHOLDER_VOTE: a vote, meeting result or court order on a transaction that was already announced.
+  CORPORATE_ACTION: reverse or forward split, name change, conference participation, dividend declaration.
+  ACTIVISM: a third party (activist fund, shareholder) asks the issuer for something (letter, nominations, proxy).
   FINANCING: the issuer raises capital (shares, units, warrants, convertibles, bought deal, private placement).
   EARNINGS: periodic financial results.
   OTHER: anything else.

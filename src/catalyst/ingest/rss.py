@@ -61,7 +61,8 @@ class FeedPoller:
     async def _get(self, feed: FeedConfig, headers: dict[str, str]):  # noqa: ANN202
         if not feed.impersonate:
             resp = await self.client.get(feed.url, headers=headers, follow_redirects=True)
-            resp.raise_for_status()
+            if resp.status_code != 304:  # 304 = rien de neuf, pas une erreur
+                resp.raise_for_status()
             return resp
         if self._browser is None:
             from curl_cffi.requests import AsyncSession
