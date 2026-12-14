@@ -156,13 +156,17 @@ def test_no_monetary_model_is_capped_at_b(cfg):
     assert s.tier == Tier.B and Flag.NO_MONETARY_MODEL in s.flags
 
 
-def test_approval_on_halted_small_cap_reaches_a(cfg):
-    """Cas PYPD : approbation FDA + halt T1 + petite cap sans revenus = niveau A, même sans montant ni variation."""
+def test_approval_on_halted_small_cap_is_big_but_not_sure(cfg):
+    """Cas PYPD : approbation FDA + halt T1 + petite cap sans revenus = grosse nouvelle, FRAÎCHE, mais pas « sûre ».
+
+    Avant le 27/11 ce cas était un niveau A ; PYPD a fini à -3,9 % le jour même et -20,8 % le lendemain (vente sur la
+    nouvelle). Le niveau A est désormais réservé au profil SÛR : l'approbation reste une alerte B « probable »."""
     approval = contract(event_type=EventType.REGULATORY_APPROVAL, monetary_value=None, value_usd=None)
     f = features(make_market_data(market_cap=160e6, revenue=None), halt=HALTED)
     s = score_event(approval, f, cfg.thresholds, cfg.margins, cfg.settings.paper)
     assert Flag.PRE_REVENUE in s.flags and s.materiality >= 0.6
-    assert s.tier == Tier.A and s.priced_in == PricedIn.FRESH
+    assert s.priced_in == PricedIn.FRESH and s.activity_confirmed
+    assert s.tier == Tier.B and s.profile == "PROBABLE" and "certitude seulement moyenne" in s.reasons[0]
 
 
 def test_mega_cap_approval_is_scaled_down(cfg):

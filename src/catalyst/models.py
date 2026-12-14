@@ -29,6 +29,10 @@ class EventType(StrEnum):
     STRATEGIC_REVIEW = "STRATEGIC_REVIEW"  # annoncé par la société elle-même (conseil d'administration)
     REGULATORY_APPROVAL = "REGULATORY_APPROVAL"  # un régulateur APPROUVE un produit (FDA, EMA, Santé Canada...)
     REGULATORY_MILESTONE = "REGULATORY_MILESTONE"  # étape : désignation, dépôt accepté, accord sur un protocole...
+    # Permis / autorisation administrative (forage, levé, bail minier, évaluation environnementale, accord ministériel) :
+    # séparé des approbations de produits, qu'il gonflait (un permis de levé par drone notait plus qu'une approbation FDA).
+    PERMIT = "PERMIT"
+    CLINICAL_RESULT = "CLINICAL_RESULT"  # résultats d'essai clinique (topline, critère principal atteint ou non)
     SHAREHOLDER_VOTE = "SHAREHOLDER_VOTE"  # vote des actionnaires (souvent sur un deal déjà connu)
     CORPORATE_ACTION = "CORPORATE_ACTION"  # regroupement d'actions, changement de nom, conférences...
     ACTIVISM = "ACTIVISM"  # un TIERS (actionnaire activiste) réclame quelque chose : opinion, pas décision
@@ -259,6 +263,9 @@ class Catalyst(BaseModel):
     offer_price_per_share: float | None = None
     offer_currency: str | None = None
     offer_price_quote_ccy: float | None = None  # prix offert converti dans la devise de cotation
+    offer_cash: bool | None = None  # contrepartie en espèces (True), en actions (False), mixte ou inconnue (None)
+    expected_close_months: float | None = None  # mois restants jusqu'à la clôture annoncée du rachat
+    expected_close_text: str | None = None  # ex. « first quarter of 2027 »
     dilution_flag: bool = False
     counterparty: str | None = None
     extractor: str = "rules"
@@ -397,6 +404,14 @@ class ScoreResult(BaseModel):
     tier: Tier = Tier.C
     reasons: list[str] = Field(default_factory=list)
     flags: list[str] = Field(default_factory=list)
+    # Lecture en deux axes (voir quant/score.py) : est-on SÛR que le scénario se réalise, et combien peut-il rapporter ?
+    playbook: str | None = None  # ARBITRAGE, HALT, RACHAT, APPROBATION, CONTRAT, ESSAI, AUTRE
+    certitude: float | None = None  # estimation a priori 0-1 (taux de réussite documenté du type de cas), à calibrer
+    certitude_reason: str | None = None
+    potential_pct: float | None = None  # gain visé si le scénario se réalise (écart au prix offert, prime…), si chiffrable
+    downside_pct: float | None = None  # perte si le scénario échoue (retour au cours d'avant l'annonce), si chiffrable
+    annualized_pct: float | None = None  # arbitrage : rendement ramené à un an (date de clôture annoncée)
+    profile: str | None = None  # SUR | PROBABLE | PARI | FAIBLE
 
     def add_flag(self, flag: str) -> None:
         if flag not in self.flags:

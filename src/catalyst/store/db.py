@@ -121,6 +121,25 @@ CREATE TABLE IF NOT EXISTS halts (
     reason      TEXT,
     PRIMARY KEY (symbol, market)
 );
+
+-- Scanner de marché : une ligne par titre et par jour (fortes hausses, avec ou sans nouvelle qui les explique)
+CREATE TABLE IF NOT EXISTS movers (
+    id            INTEGER PRIMARY KEY,
+    day           TEXT NOT NULL,
+    symbol        TEXT NOT NULL,
+    region        TEXT NOT NULL,
+    name          TEXT,
+    t_seen        TEXT NOT NULL,
+    change_pct    REAL,
+    price         REAL,
+    dollar_volume REAL,
+    rvol          REAL,
+    market_cap    REAL,
+    news_id       INTEGER REFERENCES news(id),
+    explanation   TEXT,
+    alerted       INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(day, symbol)
+);
 """
 
 
@@ -222,6 +241,14 @@ class Database:
 
     def get_news(self, news_id: int) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM news WHERE id = ?", (news_id,)).fetchone()
+
+    def recent_news_for_symbol(self, yahoo_symbol: str, since: datetime) -> list[sqlite3.Row]:
+        """Nouvelles déjà analysées (non doublons) d'un même émetteur depuis `since`."""
+        return self.query(
+            "SELECT DISTINCT n.id, n.title, n.source, n.t_published, n.t_seen FROM catalysts c JOIN news n ON n.id = c.news_id "
+            "WHERE c.symbol = ? AND n.status != 'DUPLICATE' AND COALESCE(n.t_published, n.t_seen) >= ? ORDER BY n.id",
+            (yahoo_symbol, iso(since)),
+        )
 
     # -------------------------------------------------------------- catalysts
     def insert_catalyst(self, news_id: int, catalyst: Catalyst, raw: dict | None, created_at: datetime) -> int:
@@ -348,6 +375,31 @@ class Database:
         self.conn.commit()
 
     # ------------------------------------------------------------------ halts
+    def mover_seen(self, day: str, symbol: str) -> bool:
+        return self.conn.execute("SELECT 1 FROM movers WHERE day = ? AND symbol = ? LIMIT 1", (day, symbol)).fetchone() is not None
+
+    def insert_mover(self, day: str, mover: Any, t_seen: datetime, news_id: int | None, explanation: str | None, alerted: bool) -> int:
+        return self._insert(
+            "INSERT OR IGNORE INTO movers (day, symbol, region, name, t_seen, change_pct, price, dollar_volume, rvol, "
+            "market_cap, news_id, explanation, alerted) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (day, mover.symbol, mover.region, mover.name, iso(t_seen), mover.change_pct, mover.price, mover.dollar_volume,
+             mover.rvol, mover.market_cap, news_id, explanation, int(alerted)),
+        )  # fmt: skip
+
+    def news_since(self, since: datetime) -> list[sqlite3.Row]:
+        return self.query(
+            "SELECT id, source, title, summary, body, status, keyword_hits, t_published, t_seen FROM news "
+            "WHERE t_seen >= ? AND status != 'DUPLICATE' AND status != 'HALT_NOTICE' ORDER BY id",
+            (iso(since),),
+        )
+
+    def catalyst_symbols_since(self, since: datetime) -> dict[int, str]:
+        rows = self.query(
+            "SELECT c.news_id, c.symbol FROM catalysts c JOIN news n ON n.id = c.news_id WHERE n.t_seen >= ? AND c.symbol IS NOT NULL",
+            (iso(since),),
+        )
+        return {int(r["news_id"]): r["symbol"] for r in rows}
+
     def upsert_halt(
         self, symbol: str, market: str, status: str, at: datetime, source: str, reason: str | None = None
     ) -> None:

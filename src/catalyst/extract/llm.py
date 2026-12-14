@@ -65,10 +65,13 @@ Rules:
   ACQUISITION: the issuer buys another company or assets.
   MERGER: business combination where neither party is clearly the target.
   STRATEGIC_REVIEW: the issuer's own board announces it explores strategic alternatives or a sale.
-  REGULATORY_APPROVAL: a regulator (FDA, EMA, Health Canada, ...) has granted approval, clearance, a permit or a
-    marketing authorization to the issuer, announced in this release. Not "subject to approval", not a pathway.
+  REGULATORY_APPROVAL: a health or product regulator (FDA, EMA, Health Canada, ...) has granted approval, clearance or a
+    marketing authorization for a product of the issuer, announced in this release. Not "subject to approval", not a pathway.
   REGULATORY_MILESTONE: a regulatory step that is not an approval (designation, accepted filing, PDUFA date,
     agreement on a trial design, complete response letter, clinical hold).
+  PERMIT: an administrative permit or authorization (drilling, exploration or survey permit, mining lease, environmental
+    assessment, ministerial or provincial approval of a project).
+  CLINICAL_RESULT: results of a clinical trial (topline data, primary endpoint met or missed).
   SHAREHOLDER_VOTE: a vote, meeting result or court order on a transaction that was already announced.
   CORPORATE_ACTION: reverse or forward split, name change, conference participation, dividend declaration.
   ACTIVISM: a third party (activist fund, shareholder) asks the issuer for something (letter, nominations, proxy).

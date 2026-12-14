@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from catalyst.config import AppConfig
-from catalyst.extract.deterministic import parse, rules_extraction
+from catalyst.extract.deterministic import parse, rules_extraction, ticker_context
 from catalyst.extract.validate import build_catalyst, check_name
 from catalyst.market.fx import FxRates
 from catalyst.models import Catalyst, MarketFeatures, NewsItem, ScoreResult, SourceTier
@@ -55,7 +55,7 @@ def _reextract(db: Database, cfg: AppConfig, old: Catalyst, feat: MarketFeatures
     priority = cfg.settings.listing.exchange_priority
     rules = rules_extraction(det, priority)
     cat = build_catalyst(item, det, None, priority=priority, rules_confidence=rules.confidence)
-    check_name(cat, feat.long_name)
+    check_name(cat, feat.long_name, context=ticker_context(item, det.issuer_pos))
     fx = FxRates(cfg.settings.fx, live=False)
     if cat.monetary_value and cat.currency:
         if old.monetary_value and old.value_usd and old.currency == cat.currency:

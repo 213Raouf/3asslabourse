@@ -2,7 +2,9 @@
 # ⚠ Les URL ci-dessous sont à VÉRIFIER depuis ta machine (`catalyst check-feeds`) :
 #   les fils de presse changent parfois leurs chemins RSS.
 
-poll_interval_seconds: 45
+# 30 s (au lieu de 45) : PR Newswire et GlobeNewswire ne gardent que 20 communiqués ; le 24/11 à 8 h 02 et 9 h 02, PR Newswire
+# en avait publié plus de 20 entre deux lectures (les autres sont perdus). Les flux thématiques ci-dessous servent de filet.
+poll_interval_seconds: 30
 request_timeout_seconds: 15
 # Ignore l'historique des flux : seules les nouvelles des dernières 36 h sont analysées (0 = tout).
 max_item_age_hours: 36
@@ -29,7 +31,28 @@ feeds:
     url: https://www.prnewswire.com/rss/news-releases-list.rss
     enabled: true
     tier: OFFICIAL_WIRE
-  # À ajouter quand l'URL RSS est confirmée : Business Wire, Accesswire.
+  # Flux THÉMATIQUES (vérifiés le 27/11/2026, 20 éléments chacun) : filet de sécurité aux heures de pointe (8 h, 9 h, 16 h),
+  # quand le flux général déborde. Un même communiqué lu deux fois est reconnu comme doublon (titre identique).
+  - name: prnewswire_earnings
+    url: https://www.prnewswire.com/rss/financial-services-latest-news/earnings-list.rss
+  - name: prnewswire_ma
+    url: https://www.prnewswire.com/rss/financial-services-latest-news/mergers-and-acquisitions-list.rss
+  - name: prnewswire_contracts
+    url: https://www.prnewswire.com/rss/financial-services-latest-news/contracts-list.rss
+  - name: prnewswire_fda
+    url: https://www.prnewswire.com/rss/health-latest-news/fda-approval-list.rss
+  - name: prnewswire_clinical
+    url: https://www.prnewswire.com/rss/health-latest-news/clinical-trials-medical-discoveries-list.rss
+  - name: globenewswire_earnings
+    url: https://www.globenewswire.com/RssFeed/subjectcode/13-Earnings%20Releases%20And%20Operating%20Results/feedTitle/GlobeNewswire%20-%20Earnings%20Releases%20And%20Operating%20Results
+  - name: globenewswire_ma
+    url: https://www.globenewswire.com/RssFeed/subjectcode/27-Mergers%20And%20Acquisitions/feedTitle/GlobeNewswire%20-%20Mergers%20And%20Acquisitions
+  - name: globenewswire_contracts
+    url: https://www.globenewswire.com/RssFeed/subjectcode/7-Business%20Contracts/feedTitle/GlobeNewswire%20-%20Business%20Contracts
+  - name: globenewswire_clinical
+    url: https://www.globenewswire.com/RssFeed/subjectcode/90-Clinical%20Study/feedTitle/GlobeNewswire%20-%20Clinical%20Study
+  # Business Wire : flux RSS publics testés le 27/11/2026 = vides ou mal étiquetés (une catégorie « Biotechnology » listait
+  # des tricycles). ACCESS Newswire : HTTP 403. Ces sociétés américaines restent visibles via le scanner + EDGAR (8-K).
   # TheNewswire — très utilisé par les juniors CSE/TSXV (RSS public, vérifié 2026-11-22)
   - name: thenewswire
     url: https://www.thenewswire.com/rss

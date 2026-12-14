@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from catalyst.models import Bar, Flag, HaltInfo, HaltStatus, MarketData, MarketFeatures
 from catalyst.quant.atr import wilder_atr
 from catalyst.quant.rvol import compute_extended, compute_rvol
-from catalyst.timeutil import SESSION_MINUTES, et_date, minutes_since_open, session_close_dt, session_state
+from catalyst.timeutil import SESSION_MINUTES, et_date, market_of, minutes_since_open, session_close_dt, session_state
 
 ONE_MINUTE = timedelta(minutes=1)
 
@@ -117,7 +117,8 @@ def build_features(
         f.high_52w = max(b.h for b in daily_pre[-252:])
 
     # Hors séance : le dernier prix utile est celui du pré/post-marché, pas la clôture de la veille
-    f.session_state, f.minutes_since_open = session_state(now)
+    market = market_of(md.symbol)  # jours fériés et séances écourtées propres à chaque marché (US ≠ Canada)
+    f.session_state, f.minutes_since_open = session_state(now, market)
     ext_rvol, ext_dollars = None, 0.0
     if f.session_state in ("PRE", "POST") and intraday:
         f.ext_price, f.ext_volume, ext_rvol, ext_dollars = compute_extended(
@@ -158,6 +159,7 @@ def build_features(
                 delay_minutes=md.delay_minutes,
                 min_minutes=rvol_min_minutes,
                 min_sessions=rvol_min_sessions,
+                market=market,
             )
             if f.rvol_method == "DEFAULT_CURVE":
                 f.add_flag(Flag.RVOL_DEFAULT_CURVE)

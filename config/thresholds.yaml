@@ -32,10 +32,19 @@ materiality:
     FINANCING: 0.0
     CONTRACT_WIN: 0.25
     TAKEOVER_TARGET: 0.40
+    # Permis de forage / levé / bail minier, accord ministériel ou provincial : séparés des approbations de produits
+    # le 26/11 (RUU.CN, permis de levé par drone, notait 0,74 contre 0,45 pour une approbation FDA). Aucun ne
+    # s'est échangé à plus de quelques milliers de $ le jour de la nouvelle dans l'échantillon du 24 au 26/11.
+    PERMIT: 0.20
+    # Résultats d'essais cliniques : journalisés et mesurés (niveau C) pour calibrer, PAS alertés pour l'instant.
+    # Échantillon de novembre 2026 (7 annonces « positives ») : 3 envolées (KYMR +30 %, SLS +156 %, PEPG +93 %),
+    # 4 baisses (HELP −13 %, VIR −18 %, TLSA −16 %, RZLT −6 %), et 6 sur 7 baissent de l'ouverture à la clôture.
+    CLINICAL_RESULT: 0.15
   # Événements sans modèle chiffré : coefficient selon la capitalisation en USD ([plafond, coefficient]).
   mcap_scale: [[300000000, 1.0], [2000000000, 0.85], [10000000000, 0.6], [1.0e30, 0.2]]
   large_cap_usd: 10000000000
   # Société sans revenus significatifs (revenus TTM < 5 % de la cap., ou inconnus) : bonus sur une approbation
+  # de PRODUIT seulement (les permis PERMIT n'y ont pas droit : une junior sans revenus n'est pas une biotech).
   pre_revenue_max_ratio: 0.05
   pre_revenue_boost:
     REGULATORY_APPROVAL: 1.35
@@ -77,3 +86,48 @@ tiers:
   b_min_materiality: 0.35
   # Types pouvant atteindre A sans modèle chiffré, si l'activité est confirmée (halt ou RVOL élevé)
   a_without_monetary_model: [REGULATORY_APPROVAL]
+  # Niveau A réservé au profil SÛR (certitude ≥ profile.sure_min) : grosse nouvelle incertaine = B « probable » ou « pari »
+  a_requires_sure_profile: true
+
+# Arbitrage de fusion : chemin « SÛR MAIS PETIT » vers le niveau A. Rachat signé, payé en espèces, titre coté sous le prix
+# offert. ~9 rachats amicaux signés sur 10 se concluent (8 % d'échecs sur 2 182 deals de 1990 à 2007), mais un échec fait
+# retomber le titre vers son cours d'avant l'annonce : l'alerte affiche les deux chiffres.
+arbitrage:
+  enabled: true
+  min_spread: 0.015            # sous 1,5 % restant : rien à gagner
+  min_annualized: 0.08         # niveau A : ≥ 8 % par an d'ici la date de clôture annoncée (placement sans risque ~4 %)
+  min_spread_no_date: 0.03     # niveau A sans date de clôture : écart ≥ 3 %
+  max_spread: 0.15             # au-delà, le marché doute du deal : niveau B au mieux
+  certitude_cash_definitive: 0.88
+  certitude_other_definitive: 0.65
+  certitude_not_definitive: 0.40
+  wide_spread_penalty: 0.20
+
+# Deux axes affichés sur chaque alerte : CERTITUDE (le scénario va-t-il se réaliser ?) et POTENTIEL (combien ?).
+# Profils : SÛR (certitude ≥ 0,70), PROBABLE (≥ 0,50), PARI (moins sûr mais gros potentiel), FAIBLE.
+# Les certitudes de base sont des hypothèses a priori (littérature + échantillon de novembre 2026), à recalibrer.
+profile:
+  sure_min: 0.70
+  probable_min: 0.50
+  big_materiality: 0.60
+  big_potential_pct: 0.25
+  activity_bonus: 0.15          # halt « nouvelle en attente » ou volume ≥ 3× : le marché confirme
+  big_firm_bonus: 0.10          # montant FERME qui pèse lourd pour la société (matérialité ≥ 0,60)
+  not_definitive_penalty: 0.15
+  market_disagrees_penalty: 0.20
+  base_certitude:
+    TAKEOVER_TARGET: 0.75
+    REGULATORY_APPROVAL: 0.45     # souvent anticipée : COGT +17 % mais PYPD -18 % le lendemain (approbation pendant un halt, 24/11)
+    CONTRACT_WIN: 0.50
+    MERGER: 0.45
+    EARNINGS: 0.40
+    CLINICAL_RESULT: 0.35       # binaire : 3 hausses sur 7 « bons » résultats en novembre 2026
+    STRATEGIC_REVIEW: 0.35
+    REGULATORY_MILESTONE: 0.35
+    ACQUISITION: 0.35
+    ACTIVISM: 0.35
+    PERMIT: 0.30
+    SHAREHOLDER_VOTE: 0.30
+    OTHER: 0.30
+    CORPORATE_ACTION: 0.20
+    FINANCING: 0.15

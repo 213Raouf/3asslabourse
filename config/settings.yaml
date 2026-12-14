@@ -23,6 +23,35 @@ notifier:
   recheck: true
   recheck_after_open_minutes: 6
   recheck_max_age_hours: 20
+  # Message au démarrage + bilan quotidien après la clôture (lu, noté, alerté, et pourquoi rien n'est parti).
+  # Le bilan sert aussi de témoin : s'il n'arrive pas un jour de semaine, le bot ne tournait pas.
+  startup_message: true
+  daily_digest: true
+  digest_after_minutes_et: 975   # 16 h 15 HE
+  # Halts CIRO (Canada) sur une petite capitalisation : pré-alerte, comme pour les halts US
+  ca_halt_alerts: true
+  ca_halt_max_mcap_usd: 300000000
+  # Reprise après une pause d'au moins N minutes (veille du PC, réseau) : message Discord avec la durée du trou
+  gap_notice_minutes: 10
+
+# Scanner de marché : fortes hausses du jour (screener Yahoo) croisées avec les nouvelles déjà lues.
+# Hausse AVEC nouvelle = réaction confirmée (dérive documentée : Chan 2003, Jiang et Zhu 2017) -> alerte B « probable ».
+# Hausse SANS nouvelle = listée dans le bilan seulement (mouvement de secteur, rumeur, ou fil que le bot ne lit pas).
+scanner:
+  enabled: true
+  interval_minutes: 5
+  min_minutes_after_open: 15     # le bruit des 15 premières minutes est ignoré
+  news_window_hours: 20          # nouvelles publiées depuis la veille au soir
+  max_alerts_per_day: 8
+  edgar_lookup: true             # titre US sans communiqué dans nos fils : chercher un 8-K / 6-K (SEC). User-Agent : SEC_USER_AGENT dans .env
+  regions:
+    us: {min_change_pct: 8, min_rvol: 2.5, min_price: 1.0, min_dollar_volume: 2000000, min_market_cap: 50000000}
+    ca: {min_change_pct: 8, min_rvol: 2.5, min_price: 0.10, min_dollar_volume: 300000, min_market_cap: 20000000}
+
+system:
+  # Windows : empêche la mise en veille AUTOMATIQUE pendant `catalyst run` (le 27/11, veille de 13 h 49 à 19 h 13).
+  # Capot fermé ou bouton d'alimentation : la veille reste possible (régler les options d'alimentation).
+  keep_awake: true
 
 # Analyste IA : workflow en 3 agents (filtre -> recherche -> analyste) qui explique chaque alerte
 # (signe, interprétation, gestion typique, pièges). Ne modifie jamais le niveau A/B/C (score déterministe, rejouable).

@@ -104,7 +104,14 @@ async def cmd_run(cfg: AppConfig, args: argparse.Namespace) -> int:
             print(json.dumps(stats, ensure_ascii=False))
             return 0
         log.info("démarrage : %d flux, poll toutes les %ds", len(cfg.sources.feeds), cfg.sources.poll_interval_seconds)
-        await pipeline.run_forever()
+        from catalyst.keepawake import allow_sleep, prevent_sleep
+
+        if cfg.settings.system.keep_awake and prevent_sleep():
+            log.info("anti-veille actif : Windows ne mettra pas le PC en veille automatique tant que le bot tourne")
+        try:
+            await pipeline.run_forever()
+        finally:
+            allow_sleep()
     return 0
 
 
@@ -223,6 +230,25 @@ def cmd_report(cfg: AppConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """Ce que les cours ont fait après les nouvelles écartées (filtrées, rejetées, notées C)."""
+    from datetime import timedelta
+
+    from catalyst.outcomes.audit import audit_report, run_audit
+
+    db = Database(args.db or cfg.settings.database_path)
+    since = _since(args.since) or (utcnow() - timedelta(days=7))
+    cad = cfg.settings.fx.static_to_usd.get("CAD", 0.72)
+    items = run_audit(db, since, cfg.settings.listing.exchange_priority, cad, utcnow())
+    text = audit_report(items, since)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"audit écrit : {args.out}")
+    else:
+        print(text)
+    return 0
+
+
 def cmd_replay(cfg: AppConfig, args: argparse.Namespace) -> int:
     from catalyst.backtest.replay import replay, replay_report
 
@@ -252,7 +278,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", default="config", help="dossier de configuration (défaut : config)")
     parser.add_argument("--db", default=None, help="chemin de la base SQLite (défaut : settings.yaml)")
     parser.add_argument("-v", "--verbose", action="store_true")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("--log-file", default=None, help="écrit le journal dans ce fichier (UTF-8, ajout) au lieu de la console")
+    sub =parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("run", help="surveille les flux en continu")
     p.add_argument("--once", action="store_true", help="un seul cycle puis sortie")
@@ -281,6 +308,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--since", help="date ISO (ex. 2026-11-01)")
     p.add_argument("--out", help="écrit le rapport dans un fichier Markdown")
 
+    p = sub.add_parser("audit", help="mesure ce qu'ont fait les cours après les nouvelles écartées (filtrées, rejetées, C)")
+    p.add_argument("--since", help="date ISO (défaut : 7 derniers jours)")
+    p.add_argument("--out", help="écrit l'audit dans un fichier Markdown")
+
     p = sub.add_parser("replay", help="rejoue l'historique avec les seuils actuels")
     p.add_argument("--since")
     p.add_argument("--horizon", default="1d")
@@ -304,9 +335,12 @@ def _force_utf8() -> None:
 def main(argv: list[str] | None = None) -> int:
     _force_utf8()
     args = build_parser().parse_args(argv)
+    # --log-file : utile sans console (pythonw lancé par le Planificateur de tâches, où stdout/stderr valent None).
+    log_kwargs: dict = {"filename": args.log_file, "encoding": "utf-8"} if args.log_file else {}
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s : %(message)s",
+        **log_kwargs,
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     # yfinance logue « possibly delisted » en ERROR pour des barres 1 min vides (normal sur les juniors illiquides) ;
@@ -320,6 +354,7 @@ def main(argv: list[str] | None = None) -> int:
         "ai-check": cmd_ai_check,
         "track": cmd_track,
         "report": cmd_report,
+        "audit": cmd_audit,
         "replay": cmd_replay,
         "eval-extract": cmd_eval_extract,
     }
@@ -330,6 +365,9 @@ def main(argv: list[str] | None = None) -> int:
         return handler(cfg, args)
     except KeyboardInterrupt:
         return 130
+    except Exception:
+        logging.getLogger("catalyst").exception("arrêt sur erreur inattendue")
+        raise
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
 import httpx
@@ -32,7 +33,9 @@ from catalyst.notify.format import (
     EVENT_LABELS,
     FIRMNESS_LABELS,
     PRICED_IN_LABELS,
+    PROFILE_LABELS,
     cap_bucket,
+    certitude_label,
     fmt_duration,
     fmt_money,
     fmt_pct,
@@ -148,7 +151,29 @@ def four_lights(feat: MarketFeatures, score: ScoreResult) -> list[str]:
     return [cap, _halt_light(feat), _reaction_light(feat, score), _liquidity_light(feat, score)]
 
 
+def profile_line(score: ScoreResult) -> str:
+    """« 🎯 SÛR · certitude élevée · potentiel +3,1 % · si échec −12 % » : les deux axes en une ligne."""
+    if not score.profile:
+        return ""
+    parts = [f"{PROFILE_LABELS.get(score.profile, score.profile)} · certitude {certitude_label(score.certitude)}"]
+    if score.potential_pct is not None:
+        parts.append(f"potentiel {fmt_pct(score.potential_pct)}")
+    if score.annualized_pct is not None:
+        parts.append(f"≈ {fmt_pct(score.annualized_pct, signed=False)} par an")
+    if score.downside_pct is not None:
+        parts.append(f"si échec {fmt_pct(score.downside_pct)}")
+    line = " · ".join(parts)
+    if score.certitude_reason:
+        line += f"\n_{score.certitude_reason}_"
+    return line
+
+
 def verdict_reason(feat: MarketFeatures, score: ScoreResult) -> str:
+    if score.tier == Tier.A and score.playbook == "ARBITRAGE":
+        return (
+            f"Rachat signé : gain plafonné à {fmt_pct(score.potential_pct)} si le deal se conclut (probable, pas garanti). "
+            "C'est le risque d'échec qui paie cet écart."
+        )
     if score.tier == Tier.A:
         if feat.halt.status == HaltStatus.HALTED:
             trigger = f"halt {feat.halt.reason or ''} en cours".replace("  ", " ")
@@ -206,6 +231,10 @@ def build_alert_messages(
         materiality_lines.append(f"Prime vs cours pré-annonce : {fmt_pct(comps['premium'])}")
     if comps.get("spread_remaining") is not None:
         materiality_lines.append(f"**Reste à gagner jusqu'au prix d'offre : {fmt_pct(comps['spread_remaining'])}**")
+    if cat.offer_cash is not None:
+        materiality_lines.append("Contrepartie : " + ("en espèces" if cat.offer_cash else "en actions de l'acheteur"))
+    if cat.expected_close_text:
+        materiality_lines.append(f"Clôture prévue : {cat.expected_close_text}")
     if comps.get("mcap_factor") is not None:
         materiality_lines.append(f"Coefficient taille de la société : ×{fr_number(comps['mcap_factor'], 2)}")
     if comps.get("pre_revenue_boost") is not None:
@@ -239,12 +268,30 @@ def build_alert_messages(
         ("⛔ " if f in SEVERE_FLAGS else "⚠ ") + FLAG_LABELS_FR.get(f, f) for f in score.flags if f not in _SHOWN_ELSEWHERE
     ]
 
+    arbitrage_lines: list[str] = []
+    if score.playbook == "ARBITRAGE":
+        annual = f" (≈ {fmt_pct(score.annualized_pct, signed=False)} par an)" if score.annualized_pct is not None else ""
+        if score.downside_pct is not None:
+            downside = (
+                f"Perte si le deal échoue : {fmt_pct(score.downside_pct)} (retour au cours d'avant l'annonce ; davantage si le "
+                "titre avait déjà monté sur des rumeurs)"
+            )
+        else:
+            downside = "Perte si le deal échoue : inconnue ici (annonce antérieure) — retrouver le cours d'avant l'annonce"
+        arbitrage_lines = [
+            f"Gain si le deal se conclut : {fmt_pct(score.potential_pct)}{annual}",
+            downside,
+            "À vérifier : autorisations restantes (antitrust, actionnaires, tribunal), date limite de l'accord, financement.",
+        ]
+
     fields = [
         _field("Les 4 feux (à lire dans l'ordre)", four_lights(feat, score)),
         _field("Catalyseur", catalyst_lines, inline=True),
         _field("Taille de la nouvelle", materiality_lines, inline=True),
         _field("Prix", market_lines),
     ]
+    if arbitrage_lines:
+        fields.insert(1, _field("Arbitrage de fusion (gain plafonné, risque d'échec)", arbitrage_lines))
     if risk_lines:
         fields.append(_field("Plan paper trading", risk_lines))
     if score.reasons and score.tier != Tier.A:
@@ -264,9 +311,11 @@ def build_alert_messages(
             f"Le marché peut maintenant juger la nouvelle du {fmt_time_et(news.t_published)}{since_alert}"
         )
     else:
+        profile = profile_line(score)
         header = (
             f"**{VERDICTS[score.tier]} — niveau {score.tier.value} — {listing.yahoo_symbol} · {display_name(cat, feat)}**\n"
-            f"{verdict_reason(feat, score)}\n"
+            + (f"{profile}\n" if profile else "")
+            + f"{verdict_reason(feat, score)}\n"
             f"Publié {fmt_time_et(news.t_published)} ({source_label(news.source)}) · alerte après {fmt_duration(latency_seconds)}"
         )
     footer = "Aide à la décision — pas un conseil financier" + (f" · score #{score_id}" if score_id is not None else "")
@@ -364,16 +413,146 @@ def build_halt_message(symbol: str, source: str, at_text: str) -> list[dict]:
 
 
 def build_us_halt_message(
-    symbol: str, code: str | None, since_text: str, mcap_usd: float | None, last_price: float | None, adv_usd: float | None
+    symbol: str,
+    code: str | None,
+    since_text: str,
+    mcap_usd: float | None,
+    last_price: float | None,
+    adv_usd: float | None,
+    regulator: str | None = None,
 ) -> list[dict]:
+    what = halt_code_label(code) or (f"halt {regulator}" if regulator else "halt")
     lines = [
-        f"⏸ **PRÉ-ALERTE HALT — {symbol}** · {halt_code_label(code) or 'halt'} · depuis {since_text}",
+        f"⏸ **PRÉ-ALERTE HALT — {symbol}** · {what} · depuis {since_text}",
         f"Capitalisation {fmt_money(mcap_usd, 'USD')} · dernier prix {fmt_price(last_price)} · "
         f"{fmt_money(adv_usd, 'USD')}/jour échangés",
         "La bourse a gelé le titre : sur une petite capitalisation, un halt « nouvelle en attente » précède souvent "
         "un communiqué important. Le bot enverra l'alerte dès que le communiqué sort.",
     ]
     return [{"content": "\n".join(lines), "allowed_mentions": {"parse": []}}]
+
+
+def build_gap_message(last: datetime, now: datetime) -> list[dict]:
+    minutes = (now - last).total_seconds() / 60
+    span = f"{fmt_time_et(last).split(' à ')[-1]} → {fmt_time_et(now).split(' à ')[-1]}"
+    duration = f"{minutes / 60:.1f} h".replace(".", ",") if minutes >= 90 else f"{minutes:.0f} min"
+    return [{
+        "content": f"⚠️ **Catalyst Radar reprend après {duration} sans lecture** ({span}). Cause probable : mise en veille du PC "
+        "ou réseau coupé. Les flux ne gardent que leurs derniers communiqués : ce qui est sorti pendant la pause a pu être perdu.",
+        "allowed_mentions": {"parse": []},
+    }]  # fmt: skip
+
+
+MOVER_STATUS_LABELS = {
+    "FILTERED": "écartée par le filtre de mots-clés",
+    "REJECTED": "écartée (ticker non reconnu)",
+    "SCORED": "notée",
+    "NEW": "en cours d'analyse",
+}
+
+
+def build_mover_message(mover, news: dict | None, filing=None, *, status_label: str | None = None, name_ok: bool = True) -> list[dict]:  # noqa: ANN001
+    """Scanner : action en forte hausse ET nouvelle (ou dépôt SEC) qui l'explique : la réaction du marché est confirmée."""
+    rvol = f" · volume ×{fr_number(mover.rvol, 1)} une séance normale" if mover.rvol else ""
+    cur = mover.currency or ""
+    lines = [
+        f"📈 **🟠 RÉACTION CONFIRMÉE — niveau B — {mover.symbol} · {mover.name}** : {fmt_pct(mover.change_pct / 100)} "
+        f"aujourd'hui{rvol} · {fmt_money(mover.dollar_volume, cur)} échangés · cap. {fmt_money(mover.market_cap, cur)}",
+        f"{PROFILE_LABELS['PROBABLE']} · certitude moyenne · horizon : jours à semaines",
+    ]
+    if news is not None:
+        published = news.get("t_published")
+        when = fmt_time_et(datetime.fromisoformat(published)) if published else "heure inconnue"
+        status = f" — statut bot : {status_label}" if status_label else ""
+        lines.append(f"Nouvelle : « {_trim(news['title'], 160)} » ({source_label(news.get('source') or '')}, {when}){status}")
+        if not name_ok:
+            lines.append("⚠ Le nom de la société n'apparaît pas dans le titre : vérifier que la nouvelle concerne bien ce titre.")
+    elif filing is not None:
+        when = fmt_time_et(filing.filed_at) if filing.filed_at else "heure inconnue"
+        lines.append(f"Aucun communiqué dans nos fils, mais dépôt SEC : {filing.label()}, {when} — <{filing.url}>")
+    lines.append(
+        "Lecture : une forte hausse AVEC une nouvelle tend à se prolonger (dérive sur 1 à 3 mois, surtout petites caps) ; "
+        "sans nouvelle, elle se retourne plus souvent (Chan 2003 ; Jiang et Zhu 2017). Tendance statistique, pas une garantie."
+    )
+    lines.append(
+        "Pièges : entrer tard après un gros saut (attendre un repli ou une consolidation), communiqué promotionnel, "
+        "financement annoncé dans la foulée. Petite taille et stop sous le plus bas du jour."
+    )
+    return [{"content": _trim("\n".join(lines), 2000), "allowed_mentions": {"parse": []}}]
+
+
+# --------------------------------------------------------------------------- état du bot
+def build_startup_message(feeds: int, min_tier: str, poll_seconds: int) -> list[dict]:
+    return [{
+        "content": f"🟢 **Catalyst Radar démarré** · {feeds} flux lus toutes les {poll_seconds} s · alerte à partir du niveau "
+        f"{min_tier}. Un bilan arrive chaque jour de semaine après la clôture : s'il manque, le bot ne tournait pas.",
+        "allowed_mentions": {"parse": []},
+    }]  # fmt: skip
+
+
+_STATUS_LABELS = {"FILTERED": "filtrées", "DUPLICATE": "doublons", "REJECTED": "sans ticker", "SCORED": "notées", "HALT_NOTICE": "avis de halt"}
+
+
+def build_digest_message(
+    summary,  # noqa: ANN001
+    running_since: datetime | None,
+    feeds_in_error: list[str],
+    min_tier: str,
+    overflows: list[tuple[str, datetime]] | None = None,
+) -> list[dict]:
+    """Bilan de fin de journée (voir outcomes/digest.py)."""
+    s = summary
+    tiers = " · ".join(f"{t} : {s.tiers.get(t, 0)}" for t in ("A", "B", "C"))
+    statuses = ", ".join(f"{n} {_STATUS_LABELS.get(k, k.lower())}" for k, n in sorted(s.news_by_status.items(), key=lambda kv: -kv[1]))
+    lines = [f"📋 **Bilan du {s.day.day} {_MONTHS_FR[s.day.month - 1]}** · {s.news_total} nouvelles lues ({statuses or 'aucune'})"]
+    if getattr(s, "calendar_note", None):
+        lines.append(f"🗓 {s.calendar_note} : peu de communiqués et de volume ce jour-là, c'est normal.")
+    lines.append(f"Niveaux {tiers} · alertes envoyées : {s.alerts_sent}" + (f" (+{s.alerts_failed} non livrées)" if s.alerts_failed else ""))
+    if s.alerts_sent == 0 and s.tiers.get("C"):
+        why = ", ".join(f"{reason} ({n})" for reason, n in s.reasons_c)
+        lines.append(f"Aucune nouvelle n'a atteint le niveau {min_tier}. Raisons principales : {why}.")
+    for symbol, total, reason, title in s.best_c:
+        lines.append(f"· {symbol} ({fr_number(total, 2)}) — {_trim(title, 90)} → _{reason}_")
+    profiles = getattr(s, "profiles", {}) or {}
+    if profiles:
+        order = [("SUR", "sûrs"), ("PROBABLE", "probables"), ("PARI", "paris"), ("FAIBLE", "faibles")]
+        lines.append("Profils des nouvelles notées : " + " · ".join(f"{label} {profiles.get(key, 0)}" for key, label in order))
+    explained = getattr(s, "movers_explained", []) or []
+    unexplained = getattr(s, "movers_unexplained", []) or []
+    if explained or unexplained:
+        lines.append(
+            f"📈 Scanner : {len(explained) + len(unexplained)} fortes hausses échangeables, dont {len(explained)} avec une "
+            f"nouvelle ou un dépôt SEC ({sum(1 for *_, a in explained if a)} alertées)."
+        )
+        for symbol, pct, why, _alerted in explained[:4]:
+            lines.append(f"· {symbol} {fmt_pct(pct / 100)} — {_trim(why, 80)}")
+        if unexplained:
+            top = ", ".join(f"{sym} {fmt_pct(pct / 100)}" for sym, pct, _ in unexplained[:6])
+            lines.append(f"Sans nouvelle dans nos fils (secteur, rumeur ou fil non lu) : {top}")
+    if s.first_seen is not None and s.last_seen is not None:
+        coverage = f"Nouvelles lues de {fmt_time_et(s.first_seen).split(' à ')[-1]} à {fmt_time_et(s.last_seen).split(' à ')[-1]}"
+        if running_since is not None and running_since > s.first_seen:
+            coverage += f" (redémarré à {fmt_time_et(running_since).split(' à ')[-1]})"
+        lines.append(coverage + " : en dehors de cette plage, le bot ne lisait rien.")
+    for a, b, minutes in getattr(s, "gaps", []) or []:
+        duration = f"{minutes / 60:.1f} h".replace(".", ",") if minutes >= 90 else f"{minutes:.0f} min"
+        lines.append(
+            f"⚠️ Pause du bot : {fmt_time_et(a).split(' à ')[-1]} → {fmt_time_et(b).split(' à ')[-1]} ({duration}, "
+            "veille du PC ou réseau coupé)"
+        )
+    if overflows:
+        by_feed: dict[str, list[str]] = {}
+        for feed, at in overflows:
+            by_feed.setdefault(feed, []).append(fmt_time_et(at).split(" à ")[-1].replace(" HE", ""))
+        detail = ", ".join(f"{feed} ×{len(times)} ({' '.join(times[:3])})" for feed, times in by_feed.items())
+        lines.append(f"⚠️ Flux saturés (communiqués probablement perdus entre deux lectures) : {detail}")
+    if feeds_in_error:
+        lines.append("⚠️ Flux en erreur au dernier passage : " + ", ".join(feeds_in_error))
+    lines.append("_Détail des nouvelles écartées et de ce qu'elles ont fait en bourse : `catalyst audit`._")
+    return [{"content": _trim("\n".join(lines), 2000), "allowed_mentions": {"parse": []}}]
+
+
+_MONTHS_FR = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
 
 
 # --------------------------------------------------------------------------- envoi

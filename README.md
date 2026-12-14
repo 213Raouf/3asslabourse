@@ -88,10 +88,23 @@ Chaque alerte commence par un **verdict en une ligne** (🟢 À REGARDER MAINTEN
 3. **Réaction** : variation depuis la publication (en % et en ATR) et volume relatif. Sous 1× la normale quelques minutes après : le marché s'en désintéresse.
 4. **Liquidité** : volume quotidien moyen en $ (peut-on entrer et sortir sans bouger le prix ?).
 
+Chaque alerte se lit sur **deux axes** : la **certitude** (le scénario va-t-il se réaliser ?) et le **potentiel**
+(combien peut-il rapporter ?). D'où quatre profils affichés sous le verdict :
+
+| Profil | Lecture | Exemple |
+|---|---|---|
+| 🎯 **SÛR** | certitude ≥ 0,70 : on est presque sûr qu'il va se passer quelque chose, même si le gain est petit | rachat signé en espèces, titre sous le prix offert |
+| ✅ **PROBABLE** | 0,50 à 0,70 : tendance documentée, pas une garantie | forte hausse confirmée après une nouvelle (dérive) |
+| 🎲 **PARI** | incertain, mais gros potentiel | résultat d'essai clinique, approbation très attendue |
+| · faible | ni sûr ni gros | — |
+
+Les certitudes sont des estimations a priori (taux documentés, échantillon de novembre 2026), réglables dans
+`thresholds.yaml` (`profile.base_certitude`) et à recalibrer avec `catalyst report`.
+
 | Niveau | Signification | Notifié |
 |---|---|---|
-| **A** 🟢 | nouvelle grosse pour la taille de la société + **fraîche** + réaction confirmée (**halt** ou RVOL ≥ 3×) + liquidité suffisante + aucune donnée critique douteuse. Validation chiffrée exigée, sauf pour les approbations réglementaires (`tiers.a_without_monetary_model`) | oui |
-| **B** 🟠 | matériel, mais une condition manque ; la section « Pourquoi pas niveau A » dit laquelle | oui (réglable : `notifier.min_tier`) |
+| **A** 🟢 | **profil SÛR uniquement** (`tiers.a_requires_sure_profile`), par deux chemins : ① **sûr et gros** : nouvelle grosse pour la taille de la société + **fraîche** + réaction confirmée (**halt** ou RVOL ≥ 3×) + liquidité suffisante + aucune donnée critique douteuse (ex. contrat ferme de 65 % des revenus annoncé pendant un halt) ; ② **sûr mais petit** : **arbitrage de fusion**, rachat signé payé en espèces, titre coté sous le prix offert, rendement ≥ 8 % par an d'ici la clôture annoncée (l'alerte chiffre aussi la perte si le deal échoue) | oui |
+| **B** 🟠 | matériel mais incertain (profil PROBABLE ou PARI : approbation FDA, gros contrat sans halt…), une condition manque (la section « Pourquoi pas niveau A » dit laquelle), ou **réaction confirmée** par le scanner | oui (réglable : `notifier.min_tier`) |
 | **C** ⚪ | journalisé seulement — sert à mesurer les opportunités manquées | non |
 
 Messages envoyés pour une alerte :
@@ -102,7 +115,9 @@ Messages envoyés pour une alerte :
 | 2. Prompt Grok | vérification sociale sur X (appui long › Copier sur mobile) |
 | 3. **Analyse IA** (1 à 3 min) | un workflow de 3 agents (voir ci-dessous) explique : **le signe, comment l'interpréter, comment ce type de cas est géré par les traders, les pièges, ce qui invaliderait la lecture**. Son avis est affiché à côté du niveau du bot, **il ne le modifie jamais** (le score reste déterministe et rejouable) |
 | 🔁 Suivi | alerte reçue hors séance : nouveau message 6 min après l'ouverture ; alerte pendant un halt : 5 min après la reprise (même en après-marché) |
-| ⏸ Pré-alerte halt | halt US « nouvelle en attente » (T1, T2, T12, H10) sur une société < 300 M$ : souvent quelques minutes **avant** le communiqué |
+| ⏸ Pré-alerte halt | halt US « nouvelle en attente » (T1, T2, T12, H10) **ou halt CIRO (Canada)** sur une société < 300 M$ : souvent quelques minutes **avant** le communiqué |
+| 📈 Réaction confirmée | **scanner** : action en forte hausse (≥ 8 %, volume ≥ 2,5× une séance normale, assez de $ échangés) **et** nouvelle lue par le bot (même écartée par le filtre) ou dépôt 8-K à la SEC qui l'explique. Niveau B, profil PROBABLE |
+| ⚠️ Reprise | le bot reprend après ≥ 10 min sans lecture (veille du PC, réseau) : durée du trou |
 
 ### L'analyste IA : 3 agents plutôt qu'une requête
 
@@ -160,6 +175,38 @@ Mesure les résultats arrivés à échéance (déjà fait automatiquement toutes
 Entonnoir, latence par flux, rendement par niveau et horizon, faux positifs, opportunités manquées.
 
 ```bash
+.venv/bin/catalyst audit --since 2026-11-22 --out data/audit.md
+```
+
+Ce que les cours ont fait après les nouvelles ÉCARTÉES (filtrées par mots-clés, rejetées, notées C) : le suivi
+automatique ne mesure que les nouvelles notées, l'audit mesure aussi le reste avec les barres journalières Yahoo, par
+type de nouvelle. Une famille qui monte souvent alors qu'on l'écarte à chaque fois = trou à corriger ; une famille où
+les hausses sont rares et compensées par les baisses = rejet justifié. À relancer chaque semaine.
+
+Chaque jour de semaine à 16 h 15 HE, `run` envoie aussi un **bilan** sur Discord : nouvelles lues, niveaux, profils,
+alertes, ce qui a empêché le niveau B, la plage horaire réellement couverte, les **pauses** du bot (veille du PC), les
+**flux saturés** (communiqués perdus entre deux lectures), les **jours fériés / séances écourtées** (US ≠ Canada) et le
+résultat du **scanner** (fortes hausses avec et sans nouvelle). Pas de bilan un jour de semaine = le bot ne tournait pas
+(`notifier.daily_digest` dans `config/settings.yaml`).
+
+### Scanner de marché
+
+Une nouvelle seule ne dit pas si le marché s'en soucie ; un mouvement seul ne dit pas pourquoi. Toutes les 5 minutes en
+séance (après les 15 premières minutes), le bot lit les plus fortes hausses du jour (screener Yahoo, US et Canada) et
+cherche la nouvelle qui les explique dans **tout** ce qu'il a lu depuis la veille au soir, y compris les nouvelles écartées
+par le filtre de mots-clés (résultats trimestriels, rachats d'actions…). Pour un titre américain sans communiqué dans nos
+fils, il cherche un **8-K** à la SEC (Business Wire et ACCESS Newswire ne sont pas lus : leurs flux publics sont vides ou
+bloqués). Base documentée : après une nouvelle publique, les mouvements tendent à se prolonger, sans nouvelle ils se
+retournent plus souvent (Chan 2003) ; après un saut de cours, le titre continue en moyenne 1 à 3 mois (Jiang et Zhu 2017),
+surtout sur les petites capitalisations. Tendance, pas certitude : niveau B. Réglages : `scanner` dans `settings.yaml`.
+
+### Laisser tourner le bot
+
+`run` empêche Windows de **mettre le PC en veille automatiquement** (`system.keep_awake`). Le 27/11/2026, le PC s'était
+endormi de 13 h 49 à 19 h 13 : rien n'a été lu. Une veille demandée (capot fermé, bouton) reste possible : dans les options
+d'alimentation, régler « Lorsque je ferme le capot » sur « Ne rien faire » si le portable reste fermé.
+
+```bash
 .venv/bin/catalyst replay --horizon 1d
 ```
 
@@ -188,12 +235,16 @@ de l'ordre de 0,0005 $ par communiqué filtré) ; `ollama` utilise un modèle lo
 
 ## Limites connues (à lire avant de faire confiance aux alertes)
 
-- **URL des flux non vérifiées** : ce dépôt a été développé sans accès réseau aux fils de presse. Lance `catalyst check-feeds` d'abord.
-- **Newsfile Corp** (très utilisé par les juniors TSXV/CSE) n'est pas encore configuré : URL RSS à trouver.
-- **Halts canadiens** : détectés via les titres « CIRO Trading Halt - XXX » du fil CNW — format à confirmer sur de vrais avis.
+- **Flux limités à leurs 20 derniers communiqués** (PR Newswire, GlobeNewswire, CNW) : aux heures de pointe (8 h, 9 h, 16 h),
+  le flux général peut déborder entre deux lectures (24/11 : 8 h 02 et 9 h 02). Lecture toutes les 30 s, flux thématiques en
+  filet, et saturation signalée dans le bilan. Pendant une pause du bot, tout ce qui dépasse les 20 derniers est perdu.
+- **Business Wire et ACCESS Newswire** ne sont pas lus (flux publics vides, mal étiquetés ou bloqués, testés le 27/11/2026) :
+  leurs sociétés américaines restent visibles via le scanner et EDGAR (8-K), avec un retard.
+- **Halts canadiens** : avis « Canadian Investment Regulatory Organization Trading Halt - XXX » du fil CNW (format vérifié sur
+  13 avis réels du 23 au 27/11/2026 ; l'ancienne version, qui attendait « CIRO », n'en avait détecté aucun).
+- **Jours fériés** : calendriers NYSE et TSX 2026-2027 codés en dur dans `timeutil.py`, à mettre à jour chaque année.
 - **yfinance** : non officiel, cotations canadiennes probablement retardées (~15 min), barres 1 min limitées à ~7 jours, revenus parfois absents.
 - **Golden set synthétique** : 11 communiqués fictifs à 100 % ; la précision réelle sera plus basse. Ajoute de vrais communiqués annotés (objectif ~50).
-- **Jours fériés** non gérés (une séance fériée apparaît sans transactions).
 - **Extracteurs LLM** testés avec un client simulé uniquement ; à valider avec `eval-extract --llm`.
 - SEDAR+ et EDGAR ne sont pas encore des sources de détection.
 
@@ -202,16 +253,16 @@ de l'ordre de 0,0005 $ par communiqué filtré) ; `ollama` utilise un modèle lo
 ```
 config/                 seuils, sources, mots-clés, réglages
 src/catalyst/
-  ingest/               RSS, HTML → texte, mots-clés, déduplication
+  ingest/               RSS, HTML → texte, mots-clés, déduplication, EDGAR (8-K)
   extract/              regex (deterministic), LLM (llm), validateur, évaluation du golden set
-  market/               yfinance, fournisseur statique, taux de change, halts
+  market/               yfinance, fournisseur statique, taux de change, halts, scanner de marché
   quant/                ATR, RVOL, mesures pré-annonce, matérialité, priced-in, score A/B/C
   notify/               Discord (verdict + 4 feux, suivi, pré-alerte halt), prompt Grok, mise en forme française
   analyst/              workflow IA à 3 agents (filtre, chercheur, analyste) ; backends Gemini et Claude ; gateway (limites de débit, retries) ; dossier de données
   outcomes/             suivi des résultats, rapport
   backtest/             rejeu des seuils
   pipeline.py, cli.py   orchestrateur et ligne de commande
-tests/                  127 tests hors-ligne (+ fixtures/golden)
+tests/                  196 tests hors-ligne (+ fixtures/golden)
 examples/               communiqué et données de marché fictifs pour la démo
 ```
 

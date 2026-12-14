@@ -48,7 +48,7 @@ def _close(a: float, b: float, tol: float = 0.01) -> bool:
 
 def _grounded_mention(value: float, det: DeterministicParse, evidence: str | None, text: str) -> MoneyMention | None:
     for mm in det.money:
-        if not mm.per_share and _close(mm.value, value):
+        if mm.is_amount and _close(mm.value, value):
             return mm
     if evidence:
         ev = normalize_ws(evidence)
@@ -168,6 +168,8 @@ def build_catalyst(
         if det.offer_price is not None:
             cat.offer_price_per_share = det.offer_price.value
             cat.offer_currency = det.offer_price.currency or det.default_currency(cat.listing)
+            cat.offer_cash = det.offer_cash
+            cat.expected_close_months, cat.expected_close_text = det.expected_close_months, det.expected_close_text
         elif llm is not None and llm.offer_price_per_share:
             if _number_in_text(llm.offer_price_per_share, text):
                 cat.offer_price_per_share = llm.offer_price_per_share
@@ -187,22 +189,54 @@ def build_catalyst(
     return cat
 
 
-def check_against_market(cat: Catalyst, md: MarketData, min_name_score: float = 70.0) -> None:
+def check_against_market(cat: Catalyst, md: MarketData, min_name_score: float = 70.0, context: str | None = None) -> None:
     """Deuxième contrôle, après récupération des données de marché : le ticker est-il le bon ?"""
     if md.last_price is None and not md.daily:
         cat.rejected, cat.reject_reason = True, "TICKER_NOT_FOUND"
         return
-    check_name(cat, md.long_name or md.short_name, min_name_score)
+    check_name(cat, md.long_name or md.short_name, min_name_score, context=context)
 
 
-def check_name(cat: Catalyst, market_name: str | None, min_name_score: float = 70.0) -> None:
-    """Le nom de société du communiqué correspond-il à la fiche boursière du ticker ?"""
-    if not cat.company or not market_name:
+# Mots trop courants pour prouver qu'un nom de société figure dans un texte (« Gold », « Resources », « First »...).
+_GENERIC_NAME_WORDS = frozenset(
+    "and of de du des et the gold silver copper nickel zinc lithium uranium mining mines minerals metals resources resource "
+    "exploration explorations ventures energy power oil gas petroleum technologies technology tech therapeutics "
+    "pharmaceuticals pharma biosciences bio sciences health medical capital financial global international industries "
+    "systems solutions first new north south east west american canadian canada united royal national partners trust "
+    "fund bank bancorp acquisition acquisitions".split()
+)
+
+
+def _acronym(normalized: str) -> str:
+    return "".join(word[0] for word in normalized.split() if word not in {"and", "of", "de", "et"})
+
+
+def name_in_text(market_name: str, context: str) -> bool:
+    """Le premier mot distinctif du nom de la fiche boursière figure-t-il dans le texte (titre, abords du ticker) ?"""
+    tokens = [t for t in normalize_company(market_name).split() if len(t) >= 3 and t not in _GENERIC_NAME_WORDS]
+    if not tokens:
+        return False
+    return re.search(r"(?<![a-z0-9])" + re.escape(tokens[0]) + r"(?![a-z0-9])", normalize_company(context)) is not None
+
+
+def check_name(cat: Catalyst, market_name: str | None, min_name_score: float = 70.0, context: str | None = None) -> None:
+    """Le nom de société du communiqué correspond-il à la fiche boursière du ticker ?
+
+    `context` (titre + texte autour du ticker) sert de second avis : sur les 5 TICKER_UNCERTAIN du 24-26/11, les 5 étaient
+    faux, car le « nom » extrait était une ligne de date (TheNewswire) ou une phrase du paragraphe « À propos ».
+    """
+    if not market_name or not normalize_company(market_name):
         cat.add_flag(Flag.NAME_UNCHECKED)
         return
-    a, b = normalize_company(cat.company), normalize_company(market_name)
-    if not a or not b:
+    b = normalize_company(market_name)
+    a = normalize_company(cat.company) if cat.company else ""
+    if a and fuzz.token_set_ratio(a, b) >= min_name_score:
+        return
+    if a and len(a) >= 2 and a.replace(" ", "") == _acronym(b):  # « HII » = Huntington Ingalls Industries
+        return
+    if context and name_in_text(market_name, context):
+        return
+    if not a:
         cat.add_flag(Flag.NAME_UNCHECKED)
         return
-    if fuzz.token_set_ratio(a, b) < min_name_score:
-        cat.add_flag(Flag.TICKER_UNCERTAIN)
+    cat.add_flag(Flag.TICKER_UNCERTAIN)

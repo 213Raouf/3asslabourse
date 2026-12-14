@@ -43,6 +43,8 @@ class KeywordConfig(BaseModel):
     triggers: list[str] = Field(default_factory=list)
     dilution: list[str] = Field(default_factory=list)
     exclude: list[str] = Field(default_factory=list)
+    # Caractères du résumé RSS lus par le filtre (même fenêtre pour tous les fils ; 0 = tout le résumé).
+    summary_chars: int = 600
 
 
 class ExtractorConfig(BaseModel):
@@ -65,6 +67,46 @@ class NotifierConfig(BaseModel):
     recheck: bool = True
     recheck_after_open_minutes: float = 6.0
     recheck_max_age_hours: float = 20.0
+    # Message au démarrage + bilan de la journée après la clôture (jours de semaine) : un bilan absent = bot arrêté.
+    startup_message: bool = True
+    daily_digest: bool = True
+    digest_after_minutes_et: int = 16 * 60 + 15  # 16 h 15 HE
+    # Pré-alerte sur les halts CIRO (Canada) d'une petite capitalisation : même logique que pour les halts US.
+    ca_halt_alerts: bool = True
+    ca_halt_max_mcap_usd: float = 300e6
+    # Le bot reprend après une longue pause (veille du PC, réseau coupé) : message Discord avec la durée du trou.
+    gap_notice_minutes: float = 10.0
+
+
+class ScannerRegionConfig(BaseModel):
+    min_change_pct: float = 8.0
+    min_rvol: float = 2.5  # volume du jour ÷ volume moyen d'une séance entière
+    min_price: float = 1.0
+    min_dollar_volume: float = 2_000_000  # dans la devise de cotation
+    min_market_cap: float = 50_000_000
+
+
+class ScannerConfig(BaseModel):
+    """Scanner de marché : fortes hausses du jour croisées avec les nouvelles déjà lues (voir market/scanner.py)."""
+
+    enabled: bool = True
+    interval_minutes: float = 5.0
+    min_minutes_after_open: float = 15.0  # laisser passer le bruit de l'ouverture
+    news_window_hours: float = 20.0  # nouvelles publiées depuis la veille au soir
+    max_alerts_per_day: int = 8
+    edgar_lookup: bool = True  # titre US sans nouvelle dans nos fils : chercher un 8-K / 6-K déposé à la SEC
+    regions: dict[str, ScannerRegionConfig] = Field(
+        default_factory=lambda: {
+            "us": ScannerRegionConfig(),
+            "ca": ScannerRegionConfig(min_price=0.10, min_dollar_volume=300_000, min_market_cap=20_000_000),
+        }
+    )
+
+
+class SystemConfig(BaseModel):
+    # Windows : empêche la mise en veille automatique tant que `catalyst run` tourne (le 27/11/2026, le PC s'est endormi
+    # de 13 h 49 à 19 h 13 : aucune nouvelle lue). Ne bloque pas une veille demandée (capot fermé, bouton).
+    keep_awake: bool = True
 
 
 class RetryConfig(BaseModel):
@@ -169,6 +211,8 @@ class Settings(BaseModel):
     outcomes: OutcomesConfig = Field(default_factory=OutcomesConfig)
     paper: PaperConfig = Field(default_factory=PaperConfig)
     analyst: AnalystConfig = Field(default_factory=AnalystConfig)
+    scanner: ScannerConfig = Field(default_factory=ScannerConfig)
+    system: SystemConfig = Field(default_factory=SystemConfig)
 
 
 class MaterialityConfig(BaseModel):
@@ -204,6 +248,8 @@ class MaterialityConfig(BaseModel):
             EventType.FINANCING: 0.0,
             EventType.CONTRACT_WIN: 0.25,
             EventType.TAKEOVER_TARGET: 0.40,
+            EventType.PERMIT: 0.20,
+            EventType.CLINICAL_RESULT: 0.15,
         }
     )
     # Événements sans modèle chiffré : coefficient selon la capitalisation (USD). [plafond, coefficient], triés.
@@ -280,6 +326,59 @@ class TiersConfig(BaseModel):
     # Types qui peuvent atteindre le niveau A SANS modèle chiffré, si l'activité est confirmée (halt ou RVOL).
     # Une approbation FDA n'a pas de « montant » à valider, mais c'est le catalyseur binaire par excellence.
     a_without_monetary_model: list[EventType] = Field(default_factory=lambda: [EventType.REGULATORY_APPROVAL])
+    # Niveau A = « on est SÛR qu'il va se passer quelque chose » : une nouvelle grosse mais incertaine (approbation FDA
+    # pendant un halt : PYPD -18 % le 24/11) reste en B, avec son profil PROBABLE ou PARI.
+    a_requires_sure_profile: bool = True
+
+
+class ArbitrageConfig(BaseModel):
+    """Arbitrage de fusion : acheter la cible d'un rachat signé EN ESPÈCES sous le prix offert (gain plafonné, probable)."""
+
+    enabled: bool = True
+    min_spread: float = 0.015  # sous 1,5 % d'écart restant : rien à gagner, on ne parle pas d'arbitrage
+    # Niveau A : le gain doit valoir le risque d'échec. Avec une date de clôture annoncée, rendement ramené à un an ≥ 8 %
+    # (un placement sans risque rapporte ~4 %) ; sans date, écart ≥ 3 %. En dessous : niveau B (« écart modeste »).
+    min_annualized: float = 0.08
+    min_spread_no_date: float = 0.03
+    max_spread: float = 0.15  # au-delà, le marché doute du deal (concurrence, antitrust, financement) : pas « sûr »
+    # Taux de réussite des rachats amicaux signés : ~90 % (2 182 deals 1990-2007, 8 % d'échecs). Estimation a priori.
+    certitude_cash_definitive: float = 0.88
+    certitude_other_definitive: float = 0.65  # contrepartie en actions ou mixte : il faudrait couvrir l'acheteur
+    certitude_not_definitive: float = 0.4  # proposition, lettre d'intention, offre non sollicitée
+    wide_spread_penalty: float = 0.2
+
+
+class ProfileConfig(BaseModel):
+    """Deux axes affichés sur chaque alerte : certitude (probabilité que le scénario se réalise) et potentiel (gain)."""
+
+    sure_min: float = 0.7  # certitude ≥ 0,70 : profil SÛR
+    probable_min: float = 0.5  # 0,50 à 0,70 : PROBABLE ; en dessous : PARI (si le potentiel est fort) ou FAIBLE
+    big_materiality: float = 0.6  # matérialité ≥ 0,60 (ou prime ≥ 25 %) : potentiel fort
+    big_potential_pct: float = 0.25
+    # Certitude a priori par type d'événement (sans confirmation du marché). Hypothèses à recalibrer avec `catalyst report`.
+    base_certitude: dict[EventType, float] = Field(
+        default_factory=lambda: {
+            EventType.TAKEOVER_TARGET: 0.75,  # rachat signé : le titre va vers le prix offert (s'il n'y est pas déjà)
+            EventType.REGULATORY_APPROVAL: 0.45,  # souvent anticipée : COGT +17 %, mais PYPD -18 % le lendemain (24/11)
+            EventType.CONTRACT_WIN: 0.5,
+            EventType.MERGER: 0.45,
+            EventType.EARNINGS: 0.4,
+            EventType.CLINICAL_RESULT: 0.35,  # binaire : 3 hausses sur 7 « bons » résultats en novembre 2026
+            EventType.STRATEGIC_REVIEW: 0.35,
+            EventType.REGULATORY_MILESTONE: 0.35,
+            EventType.ACQUISITION: 0.35,
+            EventType.ACTIVISM: 0.35,
+            EventType.PERMIT: 0.3,
+            EventType.SHAREHOLDER_VOTE: 0.3,
+            EventType.OTHER: 0.3,
+            EventType.CORPORATE_ACTION: 0.2,
+            EventType.FINANCING: 0.15,  # dilution : le sens attendu est la BAISSE
+        }
+    )
+    activity_bonus: float = 0.15  # halt « nouvelle en attente » ou volume ≥ 3× : le marché confirme
+    big_firm_bonus: float = 0.10  # montant ferme qui pèse lourd pour la société (matérialité ≥ big_materiality)
+    not_definitive_penalty: float = 0.15
+    market_disagrees_penalty: float = 0.2
 
 
 class Thresholds(BaseModel):
@@ -289,6 +388,8 @@ class Thresholds(BaseModel):
     liquidity: LiquidityConfig = Field(default_factory=LiquidityConfig)
     risk: RiskConfig = Field(default_factory=RiskConfig)
     tiers: TiersConfig = Field(default_factory=TiersConfig)
+    arbitrage: ArbitrageConfig = Field(default_factory=ArbitrageConfig)
+    profile: ProfileConfig = Field(default_factory=ProfileConfig)
 
 
 class SectorMargins(BaseModel):

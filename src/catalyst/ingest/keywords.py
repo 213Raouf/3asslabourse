@@ -40,6 +40,18 @@ class KeywordFilter:
         self._triggers = _compile(cfg.triggers)
         self._dilution = _compile(cfg.dilution)
         self._exclude = _compile(cfg.exclude)
+        self.summary_chars = cfg.summary_chars
+
+    def match_item(self, title: str, summary: str) -> KeywordResult:
+        """Titre + début du résumé RSS, avec la MÊME fenêtre pour tous les fils.
+
+        Les fils ne livrent pas le même résumé (≈ 190 car. GlobeNewswire, 290 CNW/PR Newswire, 500 Newsfile, mais le
+        communiqué ENTIER chez TheNewswire) : sans fenêtre commune, TheNewswire passait 64 nouvelles sur 69, surtout via
+        des formules de fin de texte (« subject to TSXV approval », « shareholders of record »).
+        """
+        if self.summary_chars > 0:
+            summary = summary[: self.summary_chars]
+        return self.match(f"{title}\n{summary}")
 
     def match(self, text: str) -> KeywordResult:
         folded = fold(text)

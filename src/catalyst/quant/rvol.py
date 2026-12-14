@@ -37,10 +37,11 @@ def compute_rvol(
     delay_minutes: int = 0,
     min_minutes: float = 5,
     min_sessions: int = 3,
+    market: str | None = None,
 ) -> tuple[float | None, str | None]:
     # Avec des cotations retardées, le volume connu s'arrête à « now - délai »
     effective_now = now - timedelta(minutes=delay_minutes)
-    state, minutes = session_state(effective_now)
+    state, minutes = session_state(effective_now, market)
     if state != "OPEN" or minutes is None or minutes < min_minutes:
         return None, None
     today = et_date(effective_now)

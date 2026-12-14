@@ -16,17 +16,21 @@ from datetime import timedelta, datetime
 import httpx
 
 from catalyst.config import AppConfig
-from catalyst.extract.deterministic import parse, rules_extraction
+from catalyst.extract.deterministic import parse, rules_extraction, ticker_context
 from catalyst.extract.llm import LLMExtractor
 from catalyst.extract.validate import build_catalyst, check_against_market
 from catalyst.ingest.dedupe import Deduplicator
+from catalyst.ingest.edgar import EdgarClient
 from catalyst.ingest.keywords import KeywordFilter, KeywordResult
 from catalyst.ingest.rss import FeedPoller, fetch_full_text
 from catalyst.market.base import MarketDataProvider
 from catalyst.market.fx import FxRates
 from catalyst.market.halts import HaltRegistry, parse_halt_notice
+from catalyst.market.scanner import Mover, ScannerThresholds, fetch_movers, match_news, name_matches
 from catalyst.models import (
     Catalyst,
+    EventType,
+    Firmness,
     MarketData,
     Flag,
     HaltStatus,
@@ -40,17 +44,22 @@ from catalyst.notify.discord import (
     Notifier,
     build_alert_messages,
     build_analysis_message,
+    build_digest_message,
+    build_startup_message,
     build_triage_message,
+    build_gap_message,
     build_halt_message,
+    build_mover_message,
     build_us_halt_message,
 )
 from catalyst.notify.format import fmt_time_et
+from catalyst.outcomes.digest import summarize_day
 from catalyst.outcomes.tracker import OutcomeTracker, outcome_targets
 from catalyst.quant.features import build_features
 from catalyst.quant.score import score_event
 from catalyst.store.db import Database
 from catalyst.textutil import title_hash
-from catalyst.timeutil import session_state, utcnow
+from catalyst.timeutil import ET, UTC, iso, market_of, session_state, utcnow
 
 if TYPE_CHECKING:
     from catalyst.analyst.agents import AnalystWorkflow
@@ -85,6 +94,9 @@ class RecheckItem:
     was_halted: bool
     created: datetime
     resumed_seen_at: datetime | None = None
+    # Suivi « silencieux » : la nouvelle n'a pas été alertée (ex. rachat annoncé avant l'ouverture : l'écart restant vers
+    # le prix offert n'est mesurable qu'une fois le titre échangé). Message seulement si le suivi atteint le niveau minimal.
+    silent: bool = False
 
 
 class Pipeline:
@@ -116,11 +128,19 @@ class Pipeline:
         self.llm = llm
         self.fetch_bodies = fetch_bodies
         self.keywords = KeywordFilter(cfg.keywords)
-        self.dedupe = Deduplicator(db)
+        # Fenêtre anti-doublon ≥ âge maximal des nouvelles lues : sinon un communiqué de 30 h relu par un flux thématique
+        # (nouveau flux, redémarrage) passait pour neuf et pouvait être alerté une deuxième fois.
+        self.dedupe = Deduplicator(db, window_hours=max(24.0, cfg.sources.max_item_age_hours + 12.0))
         self.halts = HaltRegistry(db)
         self.poller = FeedPoller(http, cfg.sources.request_timeout_seconds)
         self.tracker = OutcomeTracker(db, provider)
         self.min_tier = Tier(cfg.settings.notifier.min_tier)
+        self.started_at = clock()
+        self.edgar = EdgarClient(http, cfg.sources.user_agent)
+        self._last_cycle_at: datetime | None = None
+        self._feed_last_ok: dict[str, datetime] = {}
+        self.overflows: list[tuple[str, datetime]] = []  # (flux, heure) : flux saturé, communiqués probablement perdus
+        self._last_scan: datetime | None = None
 
     # ------------------------------------------------------------------ boucle
     async def poll_once(self) -> dict[str, int]:
@@ -131,6 +151,7 @@ class Pipeline:
             if await self.halts.refresh_us(self.http, halts.nasdaq_rss):
                 await self._us_halt_prealerts()
         stats: dict[str, int] = {}
+        self._detect_overflow(feeds, batches)
         items = sorted((i for batch in batches for i in batch), key=lambda i: i.t_published or i.t_seen)
         max_age = self.cfg.sources.max_item_age_hours
         if max_age > 0:
@@ -152,6 +173,21 @@ class Pipeline:
                 log.exception("erreur pendant le suivi des alertes")
         return stats
 
+    def _detect_overflow(self, feeds, batches) -> None:  # noqa: ANN001
+        """Un flux qui ne renvoie QUE des nouveautés a probablement débordé : PR Newswire ne garde que 20 communiqués, et
+        le 24/11 à 8 h 02 et 9 h 02 il en avait publié davantage entre deux lectures (les autres sont perdus)."""
+        now = self.clock()
+        for feed, batch in zip(feeds, batches):
+            if not batch:
+                continue
+            last_ok = self._feed_last_ok.get(feed.name)
+            self._feed_last_ok[feed.name] = now
+            if last_ok is None or now - last_ok > timedelta(minutes=5) or len(batch) < 10:
+                continue  # 1re lecture ou reprise après une pause : signalée ailleurs (message de reprise)
+            if not any(self.dedupe.already_seen(item) for item in batch):
+                self.overflows.append((feed.name, now))
+                log.warning("flux %s saturé : %d communiqués tous nouveaux, d'autres ont probablement été perdus", feed.name, len(batch))
+
     async def drain(self) -> None:
         """Attend la fin des tâches de fond (analyses IA) : utile pour « run --once » et « inject »."""
         if self._background:
@@ -162,8 +198,13 @@ class Pipeline:
         track_every = self.cfg.settings.outcomes.track_interval_minutes * 60
         last_track = 0.0
         loop = asyncio.get_running_loop()
+        await self.announce_start()
         while True:
             started = loop.time()
+            try:
+                await self.check_gap()
+            except Exception:  # un avis raté ne doit jamais arrêter la surveillance
+                log.exception("avis de reprise en échec")
             stats = await self.poll_once()
             if any(k != "SKIPPED" for k in stats):
                 log.info("cycle : %s", stats)
@@ -172,7 +213,74 @@ class Pipeline:
                 if done:
                     log.info("résultats mesurés : %d", done)
                 last_track = loop.time()
+            try:
+                await self.maybe_scan()
+            except Exception:  # le scanner est un complément : il ne doit jamais arrêter la surveillance
+                log.exception("scanner de marché en échec")
+            try:
+                await self.maybe_send_digest()
+            except Exception:  # un bilan raté ne doit jamais arrêter la surveillance
+                log.exception("bilan quotidien en échec")
             await asyncio.sleep(max(1.0, interval - (loop.time() - started)))
+
+    async def check_gap(self, now: datetime | None = None) -> float | None:
+        """Le bot reprend après une longue pause (veille du PC, réseau coupé) : on le dit, durée comprise."""
+        now = now or self.clock()
+        last, self._last_cycle_at = self._last_cycle_at, now
+        if last is None:
+            return None
+        gap_min = (now - last).total_seconds() / 60
+        threshold = self.cfg.settings.notifier.gap_notice_minutes
+        if gap_min < max(threshold, 3 * self.cfg.sources.poll_interval_seconds / 60):
+            return None
+        log.warning("reprise après %.0f min sans lecture (veille du PC ?)", gap_min)
+        payload = {"from": iso(last), "to": iso(now), "minutes": round(gap_min, 1)}
+        ok, err, channel = False, None, "none"
+        if self.notifier is not None:
+            ok, err = await self.notifier.send(build_gap_message(last, now))
+            channel = self.notifier.channel
+        self.db.insert_alert(
+            score_id=None, news_id=None, kind="gap", tier=None, channel=channel, t_alert=now, latency_seconds=None,
+            delivered=ok, error=err, payload=payload,
+        )  # fmt: skip
+        return gap_min
+
+    # ------------------------------------------------------------- état du bot (démarrage, bilan quotidien)
+    async def announce_start(self) -> None:
+        cfg = self.cfg.settings.notifier
+        if not cfg.startup_message or self.notifier is None:
+            return
+        feeds = sum(1 for f in self.cfg.sources.feeds if f.enabled and f.url)
+        messages = build_startup_message(feeds, self.min_tier.value, self.cfg.sources.poll_interval_seconds)
+        ok, err = await self.notifier.send(messages)
+        self.db.insert_alert(
+            score_id=None, news_id=None, kind="startup", tier=None, channel=self.notifier.channel, t_alert=self.clock(),
+            latency_seconds=None, delivered=ok, error=err, payload=messages[0],
+        )  # fmt: skip
+
+    async def maybe_send_digest(self, now: datetime | None = None) -> bool:
+        """Un bilan par jour de semaine, après `digest_after_minutes_et` (heure de l'Est), même si le bot redémarre."""
+        cfg = self.cfg.settings.notifier
+        if not cfg.daily_digest or self.notifier is None:
+            return False
+        now = now or self.clock()
+        local = now.astimezone(ET)
+        if local.weekday() >= 5 or local.hour * 60 + local.minute < cfg.digest_after_minutes_et:
+            return False
+        day = local.date()
+        day_start = datetime.combine(day, datetime.min.time(), tzinfo=ET).astimezone(UTC)
+        if self.db.query("SELECT 1 FROM alerts WHERE kind = 'digest' AND t_alert >= ? LIMIT 1", (iso(day_start),)):
+            return False
+        summary = summarize_day(self.db, day, b_min_materiality=self.cfg.thresholds.tiers.b_min_materiality)
+        errors = sorted(self.poller.last_error)
+        overflows = [(feed, at) for feed, at in self.overflows if at >= day_start]
+        messages = build_digest_message(summary, self.started_at, errors, self.min_tier.value, overflows=overflows)
+        ok, err = await self.notifier.send(messages)
+        self.db.insert_alert(
+            score_id=None, news_id=None, kind="digest", tier=None, channel=self.notifier.channel, t_alert=now,
+            latency_seconds=None, delivered=ok, error=err, payload=messages[0],
+        )  # fmt: skip
+        return ok
 
     # --------------------------------------------------------------- ingestion
     async def process(self, item: NewsItem, fetch_body: bool = True) -> ProcessResult:
@@ -192,6 +300,8 @@ class Pipeline:
                     score_id=None, news_id=news_id, kind="halt", tier=None, channel=self.notifier.channel,
                     t_alert=self.clock(), latency_seconds=None, delivered=ok, error=err, payload=messages[0],
                 )  # fmt: skip
+            elif notice.status == "HALTED" and self.cfg.settings.notifier.ca_halt_alerts and self.notifier:
+                self._spawn(self._ca_halt_prealert(notice.symbol, item.t_published or item.t_seen, news_id))
             return ProcessResult(status=NewsStatus.HALT_NOTICE, news_id=news_id)
 
         duplicate_of = self.dedupe.find_duplicate(item, now)
@@ -199,7 +309,7 @@ class Pipeline:
             news_id = self.db.insert_news(item, thash, NewsStatus.DUPLICATE, duplicate_of=duplicate_of)
             return ProcessResult(status=NewsStatus.DUPLICATE, news_id=news_id)
 
-        kw = self.keywords.match(f"{item.title}\n{item.summary}")
+        kw = self.keywords.match_item(item.title, item.summary)
         if not kw.passed:
             news_id = self.db.insert_news(item, thash, NewsStatus.FILTERED, keyword_hits=kw.hits())
             return ProcessResult(status=NewsStatus.FILTERED, news_id=news_id)
@@ -257,6 +367,12 @@ class Pipeline:
             self.db.update_news(item.db_id, status=NewsStatus.REJECTED, error=cat.reject_reason)
             return ProcessResult(status=NewsStatus.REJECTED, news_id=item.db_id, catalyst=cat)
 
+        assert cat.listing is not None
+        twin = self.dedupe.find_translation(item, cat.listing.yahoo_symbol)
+        if twin is not None:  # version FR d'un communiqué EN déjà traité (ou l'inverse) : une seule alerte, une seule mesure
+            self.db.update_news(item.db_id, status=NewsStatus.DUPLICATE, duplicate_of=twin)
+            return ProcessResult(status=NewsStatus.DUPLICATE, news_id=item.db_id, catalyst=cat)
+
         if cat.monetary_value and cat.currency:
             rate, source = self.fx.to_usd(cat.currency)
             if rate:
@@ -267,7 +383,7 @@ class Pipeline:
         # Étape 3 — marché (le moteur quant ne voit que le catalyseur vérifié, jamais le texte)
         assert cat.listing is not None
         md = await asyncio.to_thread(self.provider.fetch, cat.listing.yahoo_symbol)
-        check_against_market(cat, md)
+        check_against_market(cat, md, context=ticker_context(item, det.issuer_pos))
         quote_ccy = md.quote_currency or ("CAD" if cat.listing.is_canadian else "USD")
         quote_rate, quote_source = self.fx.to_usd(quote_ccy)
         if cat.offer_price_per_share and quote_rate:
@@ -310,6 +426,11 @@ class Pipeline:
                         news=item, catalyst=cat, catalyst_id=catalyst_id, tier=score.tier,
                         price=features.last_price, was_halted=halted, created=now,
                     )  # fmt: skip
+        elif self.notifier is not None and settings.notifier.recheck and arbitrage_pending(cat, features):
+            self._rechecks[score_id] = RecheckItem(
+                news=item, catalyst=cat, catalyst_id=catalyst_id, tier=score.tier, price=features.last_price,
+                was_halted=features.halt.status == HaltStatus.HALTED, created=now, silent=True,
+            )  # fmt: skip
         return result
 
     # ------------------------------------------------------------- mesures de marché
@@ -332,6 +453,11 @@ class Pipeline:
             rvol_min_sessions=th.rvol.min_history_sessions,
             ext_min_dollar_volume=th.rvol.ext_min_dollar_volume,
         )
+
+    def _spawn(self, coro) -> None:  # noqa: ANN001
+        task = asyncio.create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
 
     # ------------------------------------------------------------- alertes
     def _wants_analysis(self, score: ScoreResult) -> bool:
@@ -409,7 +535,8 @@ class Pipeline:
     # ------------------------------------------------------------- suivi (réouverture / ouverture)
     def _recheck_due(self, item: RecheckItem, now: datetime) -> bool:
         cfg = self.cfg.settings.notifier
-        state, minutes = session_state(now)
+        assert item.catalyst.listing is not None
+        state, minutes = session_state(now, market_of(item.catalyst.listing.yahoo_symbol))
         if item.was_halted:
             assert item.catalyst.listing is not None
             if self.halts.status(item.catalyst.listing, now).status == HaltStatus.HALTED:
@@ -452,6 +579,12 @@ class Pipeline:
         score_id = self.db.insert_score(item.catalyst_id, snapshot_id, score, now, origin="recheck")
         if self.notifier is None:
             return
+        if item.silent:
+            # Pas d'alerte à la publication : on n'écrit que si le suivi atteint le niveau minimal (ex. arbitrage mesurable)
+            if _TIER_RANK[score.tier] <= _TIER_RANK[self.min_tier]:
+                await self._alert(item.news, cat, feat, score, score_id)
+                log.info("suivi silencieux %s : niveau %s atteint, alerte envoyée", cat.listing.yahoo_symbol, score.tier.value)
+            return
         messages = build_alert_messages(
             item.news, cat, feat, score, latency_seconds=None, score_id=score_id, followup_of=(item.tier, item.price)
         )
@@ -461,6 +594,113 @@ class Pipeline:
             t_alert=self.clock(), latency_seconds=None, delivered=ok, error=err, payload=messages[0],
         )  # fmt: skip
         log.info("suivi %s : niveau %s → %s", cat.listing.yahoo_symbol, item.tier.value, score.tier.value)
+
+    # ------------------------------------------------------------- pré-alerte halt (Canada)
+    async def _ca_halt_prealert(self, symbol: str, at: datetime, news_id: int | None) -> None:
+        """Avis CIRO « Trading Halt » sur une petite capitalisation : souvent quelques minutes AVANT le communiqué."""
+        from catalyst.market.yf import resolve_canadian_symbol
+
+        assert self.notifier is not None
+        cfg = self.cfg.settings.notifier
+        if self.clock() - at > timedelta(minutes=20):  # avis ancien (ex. au démarrage du bot)
+            return
+        try:
+            yahoo = await asyncio.to_thread(resolve_canadian_symbol, symbol)
+            if yahoo is None:
+                return
+            md = await asyncio.to_thread(self.provider.fetch, yahoo)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("pré-alerte halt CIRO %s : données de marché indisponibles (%r)", symbol, exc)
+            return
+        rate, _ = self.fx.to_usd(md.quote_currency or "CAD")
+        mcap_usd = md.market_cap * rate if md.market_cap and rate else None
+        if mcap_usd is None or mcap_usd > cfg.ca_halt_max_mcap_usd:
+            return
+        daily = md.daily_bars()[-20:]
+        adv_usd = (sum(b.v * b.c for b in daily) / len(daily)) * (rate or 1) if daily else None
+        messages = build_us_halt_message(yahoo, None, fmt_time_et(at), mcap_usd, md.last_price, adv_usd, regulator="CIRO")
+        ok, err = await self.notifier.send(messages)
+        self.db.insert_alert(
+            score_id=None, news_id=news_id, kind="halt_ca", tier=None, channel=self.notifier.channel, t_alert=self.clock(),
+            latency_seconds=(self.clock() - at).total_seconds(), delivered=ok, error=err, payload=messages[0],
+        )  # fmt: skip
+        log.info("pré-alerte halt CIRO %s (cap %.0f M$)", yahoo, mcap_usd / 1e6)
+
+    # ------------------------------------------------------------- scanner de marché
+    async def maybe_scan(self, now: datetime | None = None) -> int:
+        """Toutes les N minutes en séance : fortes hausses du jour croisées avec les nouvelles lues (voir market/scanner.py)."""
+        cfg = self.cfg.settings.scanner
+        if not cfg.enabled:
+            return 0
+        now = now or self.clock()
+        if self._last_scan is not None and (now - self._last_scan).total_seconds() < cfg.interval_minutes * 60:
+            return 0
+        regions = []
+        for region, market in (("us", "US"), ("ca", "CA")):
+            state, minutes = session_state(now, market)
+            if region in cfg.regions and state == "OPEN" and minutes is not None and minutes >= cfg.min_minutes_after_open:
+                regions.append(region)
+        if not regions:
+            return 0
+        self._last_scan = now
+        day = now.astimezone(ET).date().isoformat()
+        since = now - timedelta(hours=cfg.news_window_hours)
+        news_rows = [dict(r) for r in self.db.news_since(since)]
+        cat_symbols = self.db.catalyst_symbols_since(since)
+        alerted = self.db.query("SELECT COUNT(*) n FROM movers WHERE day = ? AND alerted = 1", (day,))[0]["n"]
+        edgar_budget, sent = 25, 0
+        for region in regions:
+            r = cfg.regions[region]
+            th = ScannerThresholds(r.min_change_pct, r.min_rvol, r.min_price, r.min_dollar_volume, r.min_market_cap)
+            res = await asyncio.to_thread(fetch_movers, region, th)
+            if res.errors:
+                log.warning("scanner %s indisponible : %s", region, "; ".join(res.errors))
+            for mover in res.movers:
+                if self.db.mover_seen(day, mover.symbol):
+                    continue
+                news = match_news(news_rows, mover, cat_symbols)
+                filing, explanation_only = None, None
+                if news is None and region == "us" and cfg.edgar_lookup and edgar_budget > 0:
+                    edgar_budget -= 1
+                    filings = await self.edgar.recent_filings(mover.base_ticker, since, form="8-K")
+                    if not filings:  # émetteurs étrangers (sociétés chinoises, israéliennes…) : formulaire 6-K
+                        filings = await self.edgar.recent_filings(mover.base_ticker, since, form="6-K")
+                    filing = next((f for f in filings if f.material), None)
+                    if filing is None and filings:  # dépôt de routine : noté pour le bilan, pas une raison d'alerter
+                        explanation_only = f"{filings[0].label()} (dépôt de routine, contenu non lu)"
+                explanation = news["title"] if news else (filing.label() if filing else explanation_only)
+                ok = False
+                already = news is not None and self.db.query(
+                    "SELECT 1 FROM alerts WHERE news_id = ? AND kind = 'catalyst' AND delivered = 1 LIMIT 1", (news["id"],)
+                )
+                if (news is not None or filing is not None) and not already and alerted < cfg.max_alerts_per_day and self.notifier:
+                    messages = build_mover_message(
+                        mover, news, filing, status_label=self._news_status_label(news),
+                        name_ok=news is None or name_matches(mover, news["title"]),
+                    )  # fmt: skip
+                    ok, err = await self.notifier.send(messages)
+                    self.db.insert_alert(
+                        score_id=None, news_id=news["id"] if news else None, kind="mover", tier="B", channel=self.notifier.channel,
+                        t_alert=self.clock(), latency_seconds=None, delivered=ok, error=err, payload=messages[0],
+                    )  # fmt: skip
+                    alerted += int(ok)
+                    sent += int(ok)
+                self.db.insert_mover(day, mover, now, news["id"] if news else None, explanation, ok)
+        return sent
+
+    def _news_status_label(self, news: dict | None) -> str | None:
+        from catalyst.notify.discord import MOVER_STATUS_LABELS
+
+        if news is None:
+            return None
+        status = news.get("status") or ""
+        if status == "SCORED":
+            rows = self.db.query(
+                "SELECT s.tier FROM scores s JOIN catalysts c ON c.id = s.catalyst_id WHERE c.news_id = ? ORDER BY s.id LIMIT 1",
+                (news["id"],),
+            )
+            return f"notée {rows[0]['tier']}" if rows else "notée"
+        return MOVER_STATUS_LABELS.get(status, status.lower() or None)
 
     # ------------------------------------------------------------- pré-alertes halt (US)
     async def _us_halt_prealerts(self) -> None:
@@ -496,3 +736,11 @@ class Pipeline:
                 error=err, payload=messages[0],
             )  # fmt: skip
             log.info("pré-alerte halt %s (%s, cap %.0f M$)", symbol, info.reason, mcap_usd / 1e6)
+
+
+def arbitrage_pending(cat: Catalyst, feat: MarketFeatures) -> bool:
+    """Rachat signé avec prix offert, publié hors séance (ou pendant un halt) : l'écart se mesure à la reprise."""
+    if not cat.offer_price_quote_ccy or cat.event_type not in (EventType.TAKEOVER_TARGET, EventType.MERGER, EventType.SHAREHOLDER_VOTE):
+        return False
+    firm = cat.firmness == Firmness.DEFINITIVE or cat.event_type == EventType.SHAREHOLDER_VOTE
+    return firm and (feat.session_state != "OPEN" or feat.halt.status == HaltStatus.HALTED)

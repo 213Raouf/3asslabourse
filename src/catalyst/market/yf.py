@@ -154,3 +154,25 @@ class YFinanceProvider:
         if md.errors:
             log.info("yfinance %s : %s", symbol, "; ".join(md.errors))
         return md
+
+
+_CA_SUFFIX_RANK = {".V": 0, ".TO": 1, ".CN": 2, ".NE": 3}
+
+
+def resolve_canadian_symbol(symbol: str) -> str | None:
+    """Sigle d'un avis CIRO (« CBI », « ALTR.P ») -> symbole Yahoo (« CBI.V », « ALTR-P.V »), via la recherche Yahoo."""
+    import yfinance as yf
+
+    base = symbol.upper()
+    try:
+        quotes = yf.Search(base, max_results=8, news_count=0).quotes or []
+    except Exception as exc:  # recherche non officielle : un échec ne doit rien casser
+        log.info("recherche Yahoo %s indisponible : %r", base, exc)
+        quotes = []
+    candidates = []
+    for q in quotes:
+        sym = str(q.get("symbol") or "").upper()
+        for suffix, rank in _CA_SUFFIX_RANK.items():
+            if sym.endswith(suffix) and sym[: -len(suffix)].replace("-", ".") == base:
+                candidates.append((rank, sym))
+    return min(candidates)[1] if candidates else None

@@ -13,8 +13,10 @@ EVENT_LABELS = {
     EventType.ACQUISITION: "Acquisition (société acheteuse)",
     EventType.MERGER: "Fusion",
     EventType.STRATEGIC_REVIEW: "Examen stratégique (annoncé par la société)",
-    EventType.REGULATORY_APPROVAL: "Approbation réglementaire (FDA, EMA, permis…)",
+    EventType.REGULATORY_APPROVAL: "Approbation d'un produit (FDA, EMA, Santé Canada…)",
     EventType.REGULATORY_MILESTONE: "Étape réglementaire (pas une approbation)",
+    EventType.PERMIT: "Permis / autorisation administrative (forage, levé, bail minier…)",
+    EventType.CLINICAL_RESULT: "Résultats d'essai clinique",
     EventType.SHAREHOLDER_VOTE: "Vote / formalité d'un deal déjà annoncé",
     EventType.CORPORATE_ACTION: "Opération sur le capital ou événement corporatif",
     EventType.ACTIVISM: "Activisme (opinion d'un actionnaire, pas une décision)",
@@ -77,7 +79,31 @@ SOURCE_LABELS = {
 
 
 def source_label(source: str) -> str:
-    return SOURCE_LABELS.get(source, source)
+    if source in SOURCE_LABELS:
+        return SOURCE_LABELS[source]
+    for prefix, label in (("prnewswire", "PR Newswire"), ("globenewswire", "GlobeNewswire"), ("newsfile", "Newsfile"),
+                          ("thenewswire", "TheNewswire"), ("cnw", "Cision (CNW)")):  # fmt: skip
+        if source.startswith(prefix):
+            return label
+    return source
+
+
+PROFILE_LABELS = {
+    "SUR": "🎯 SÛR",
+    "PROBABLE": "✅ PROBABLE",
+    "PARI": "🎲 PARI",
+    "FAIBLE": "· faible",
+}
+
+
+def certitude_label(value: float | None) -> str:
+    if value is None:
+        return "n/d"
+    if value >= 0.7:
+        return "élevée"
+    if value >= 0.5:
+        return "moyenne"
+    return "faible"
 _MONTHS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."]
 
 

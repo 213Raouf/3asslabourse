@@ -23,11 +23,18 @@ log = logging.getLogger(__name__)
 
 _SYM = r"(?P<sym>[A-Z][A-Z0-9]{0,5}(?:\.[A-Z0-9]{1,3})?)"
 _SEP = r"\s*[-–—:]\s*"
+# Sur le fil CNW, l'émetteur est écrit EN TOUTES LETTRES : « Canadian Investment Regulatory Organization Trading Halt - CBI »
+# (vérifié sur les 14 avis du 23 au 27/11/2026). L'ancienne regex n'acceptait que le sigle « CIRO » : aucun halt canadien
+# n'avait jamais été enregistré (table halts vide), les avis finissaient « sans ticker » ou « doublons ».
+_REGULATOR = (
+    r"(?:CIRO|IIROC|OCRI|OCRCVM|Canadian\s+Investment\s+Regulatory\s+Organi[sz]ation|"
+    r"Organisme\s+canadien\s+de\s+r[ée]glementation\s+des\s+investissements)"
+)
 HALT_NOTICE_RES: list[tuple[str, re.Pattern[str]]] = [
-    ("RESUMED", re.compile(r"^(?:CIRO|IIROC|OCRI|OCRCVM)\s+(?:Trade|Trading)\s+Resumption" + _SEP + _SYM, re.I)),
-    ("RESUMED", re.compile(r"^(?:CIRO|IIROC|OCRI|OCRCVM)\s*[-–]?\s*Reprise\s+(?:des\s+op[ée]rations|de\s+la\s+n[ée]gociation)" + _SEP + _SYM, re.I)),
-    ("HALTED", re.compile(r"^(?:CIRO|IIROC|OCRI|OCRCVM)\s+(?:Trading|Trade)\s+(?:Halt|Delay)" + _SEP + _SYM, re.I)),
-    ("HALTED", re.compile(r"^(?:CIRO|IIROC|OCRI|OCRCVM)\s*[-–]?\s*(?:Arr[êe]t|Suspension|Retard)\s+(?:des\s+op[ée]rations|de\s+la\s+n[ée]gociation)" + _SEP + _SYM, re.I)),
+    ("RESUMED", re.compile(r"^" + _REGULATOR + r"\s*[-–]?\s*(?:Trade|Trading)\s+Resumption" + _SEP + _SYM, re.I)),
+    ("RESUMED", re.compile(r"^" + _REGULATOR + r"\s*[-–]?\s*Reprise\s+(?:des\s+op[ée]rations|de\s+la\s+n[ée]gociation)" + _SEP + _SYM, re.I)),
+    ("HALTED", re.compile(r"^" + _REGULATOR + r"\s*[-–]?\s*(?:Trading|Trade)\s+(?:Halt|Delay)" + _SEP + _SYM, re.I)),
+    ("HALTED", re.compile(r"^" + _REGULATOR + r"\s*[-–]?\s*(?:Arr[êe]t|Suspension|Retard)\s+(?:des\s+op[ée]rations|de\s+la\s+n[ée]gociation)" + _SEP + _SYM, re.I)),
 ]  # fmt: skip
 
 

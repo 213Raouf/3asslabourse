@@ -95,13 +95,17 @@ def choose_listing(listings: list[Listing], priority: list[str]) -> Listing | No
 
 DATELINE_RE = re.compile(
     r"(?:/\s*CNW(?:\s+Telbec)?\s*/|/\s*Canada\s+NewsWire\s*/|\(GLOBE\s+NEWSWIRE\)|/\s*PRNewswire(?:-[A-Za-z]+)?\s*/|"
-    r"\(Newsfile\s+Corp\.[^)]*\)|\(BUSINESS\s+WIRE\)|\(ACCESSWIRE\)|/\s*ACCESSWIRE\s*/)\s*[-–—]+\s*",
+    r"\(Newsfile\s+Corp\.[^)]*\)|\(BUSINESS\s+WIRE\)|\(ACCESSWIRE\)|/\s*ACCESSWIRE\s*/|"
+    # « VANCOUVER – TheNewswire - November 26, 2026 (TSXV: PINN) » et « POTOMAC, MD / ACCESS Newswire / Nov 23, 2026 / »
+    r"[-–—]\s*TheNewswire\b|/\s*ACCESS\s+Newswire\s*/(?:\s*[A-Z][a-z]{2,8}\.?\s+\d{1,2},\s+\d{4}\s*/)?)"
+    r"\s*(?:[-–—]+\s*)?",
     re.IGNORECASE,
 )
 
 
 _LEADING_DATE_RE = re.compile(
-    r"^(?:[A-Z][a-z]{2,8}\.? \d{1,2}, \d{4}|\d{1,2}(?:er)? [a-zéû]{3,9}\.? \d{4})(?: \d{1,2}:\d{2}(?: ET)?)?\s*[-–—]+\s*"
+    r"^(?:[A-Z][a-z]{2,8}\.? \d{1,2}, \d{4}|\d{1,2}(?:er)? [a-zéû]{3,9}\.? \d{4})(?: \d{1,2}:\d{2}(?: ET)?)?"
+    r"(?:\s*[-–—]+\s*|\s*$)"
 )
 
 
@@ -109,7 +113,11 @@ def extract_company(text: str, issuer_pos: int | None) -> str | None:
     if issuer_pos is None:
         return None
     paren = text.rfind("(", max(0, issuer_pos - 3), issuer_pos + 1)
-    end = paren if paren != -1 else issuer_pos
+    if paren == -1:
+        # Ticker hors parenthèses (« Sanofi is listed on EURONEXT: SAN and NASDAQ: SNY », « …40 countries. NYSE: AMCR ») :
+        # ce qui précède est une phrase, pas un nom. Mieux vaut « nom inconnu » qu'un faux nom (faux TICKER_UNCERTAIN).
+        return None
+    end = paren
     start = max(0, end - 200)
     segment = text[start:end]
     dateline = None
@@ -137,7 +145,7 @@ def extract_company(text: str, issuer_pos: int | None) -> str | None:
 # Montants
 # ---------------------------------------------------------------------------
 
-_SCALE = r"(?:(?i:billions?|milliards?|millions?|thousands?|bn|mm|mln|mio)|[BMGKk])"
+_SCALE = r"(?:(?i:trillions?|billions?|milliards?|millions?|thousands?|bn|mm|mln|mio)|[BMGKk])"
 _PREFIX_CUR = r"(?:US\s?\$|U\.S\.\s?\$|USD\s?\$?|CAN\s?\$|CAD\s?\$?|CA\$|C\s?\$|CDN\s?\$|Cdn\s?\$|AU\$|A\$|AUD\s?\$?|€|EUR\s?|£|GBP\s?|\$)"
 _NUM_EN = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
 _NUM_FR = r"\d{1,3}(?:[   ]\d{3})+(?:,\d+)?|\d+(?:,\d+)?"
@@ -152,6 +160,7 @@ MONEY_SUFFIX_RE = re.compile(
 )
 
 _SCALE_VALUES = {
+    "trillion": 1e12, "trillions": 1e12,
     "b": 1e9, "bn": 1e9, "billion": 1e9, "billions": 1e9, "milliard": 1e9, "milliards": 1e9, "g": 1e9,
     "m": 1e6, "mm": 1e6, "mln": 1e6, "mio": 1e6, "million": 1e6, "millions": 1e6,
     "k": 1e3, "thousand": 1e3, "thousands": 1e3,
@@ -159,9 +168,25 @@ _SCALE_VALUES = {
 
 _PER_SHARE_RE = re.compile(
     r"^\s*(?:\(?[A-Z]{3}\)?\s*)?(?:in\s+cash\s+|cash\s+|en\s+esp[eè]ces\s+)?"
-    r"(?:per|for\s+each|a)\s+(?:\w+\s+){0,2}shares?\b|^\s*(?:en\s+esp[eè]ces\s+)?par\s+action",
+    # « $0.15 per NFT Unit », « $0.105 per FT Unit », « $2.19 per Consideration Share » : prix unitaires, pas des montants
+    r"(?:per|for\s+each|a|each)\s+(?:[\w-]+\s+){0,2}(?:shares?|units?|warrants?|subscription\s+receipts?)\b"
+    r"|^\s*(?:en\s+esp[eè]ces\s+)?par\s+(?:[\w-]+\s+){0,2}(?:actions?|unit[ée]s?|bons?)\b",
     re.IGNORECASE,
 )
+# Prix d'une unité physique (« US$7/MMbtu », « US$200/lb », « $2,400 per ounce ») ou valeur nominale : pas un montant.
+_UNIT_PRICE_AFTER_RE = re.compile(
+    r"^\s*(?:(?:/\s*|per\s+|a\s+|par\s+)(?:lbs?|pounds?|oz|ounces?|onces?|t|tonnes?|tons?|mt|dmt|wmt|mmbtu|mcf|bbls?|"
+    r"barrels?|boe|mwh|kwh|gj|gallons?|litres?|liters?|carats?|g|grams?)(?![a-z])|par\s+value)",  # « /Mcf3 » (note)
+    re.IGNORECASE,
+)
+# « closing share price of $37.81 », « exercise price of $0.25 », « par value of each share will increase from US$0.04 »
+_UNIT_PRICE_BEFORE_RE = re.compile(
+    r"(?:(?:share|stock|closing|trading|exercise|issue|offering|conversion|strike|subscription|unit)\s+price"
+    r"(?:\s+(?:of|at|was|is))?|par\s+value[^.$]{0,60}?(?:from|of|at|to))\s*$",
+    re.IGNORECASE,
+)
+_TRUNCATED_AFTER_RE = re.compile(r"^\s*(?:\.\.\.|…)")  # résumé RSS coupé au milieu du montant (« $1.8... »)
+MIN_PRIMARY_AMOUNT = 10_000.0  # sous ce seuil, ce n'est jamais la valeur d'un contrat ou d'une transaction
 
 DOC_USD_RE = re.compile(
     r"(?:amounts?\s+(?:are\s+)?(?:expressed\s+|stated\s+|presented\s+)?in\s+(?:U\.?S\.?\s+dollars|USD)|"
@@ -184,6 +209,9 @@ _NEGATIVE_CONTEXT = (
     "market capitalization", "cash on hand", "net loss", "net income", "ebitda", "chiffre d'affaires",
     "revenus", "financement", "pret", "dette", "capitalisation", "perte nette", "benefice net", "dividend",
     "dividende", "termination fee", "frais de resiliation", "break fee",
+    # taille d'un marché citée en introduction (« the global elderly care market was valued at US$1.93 trillion »)
+    "market size", "market is", "market was", "market to reach", "expected to reach", "projected to reach", "cagr",
+    "taille du marche", "le marche",
 )  # fmt: skip
 _OFFER_CONTEXT = (
     "offer", "acquire", "consideration", "receive", "cash", "purchase", "offre", "recevr", "acquer", "especes",
@@ -201,6 +229,12 @@ class MoneyMention:
     per_share: bool
     context: str  # replié (minuscules, sans accents)
     score: float = 0.0
+    unit_price: bool = False  # prix d'une unité physique, d'une action citée en passant, valeur nominale
+
+    @property
+    def is_amount(self) -> bool:
+        """Peut être la valeur d'un contrat / d'une transaction (ni prix par action, ni prix unitaire)."""
+        return not self.per_share and not self.unit_price
 
 
 def resolve_currency(token: str) -> str | None:
@@ -254,6 +288,9 @@ def find_money(text: str) -> list[MoneyMention]:
             if value <= 0:
                 continue
             after = text[m.end() : m.end() + 40]
+            if not m.group("scale") and _TRUNCATED_AFTER_RE.match(after):
+                continue  # « $1.8... » : l'échelle (« million ») a été coupée avec le résumé
+            before = text[max(0, m.start() - 90) : m.start()]
             context = fold(text[max(0, m.start() - 90) : m.end() + 60])
             mentions.append(
                 MoneyMention(
@@ -264,6 +301,7 @@ def find_money(text: str) -> list[MoneyMention]:
                     end=m.end(),
                     per_share=bool(_PER_SHARE_RE.search(after)),
                     context=context,
+                    unit_price=bool(_UNIT_PRICE_AFTER_RE.search(after) or _UNIT_PRICE_BEFORE_RE.search(before)),
                 )
             )
             taken.append((m.start(), m.end()))
@@ -286,7 +324,7 @@ def score_mentions(mentions: list[MoneyMention], text_len: int, title_len: int) 
 
 
 def choose_primary(mentions: list[MoneyMention]) -> MoneyMention | None:
-    candidates = [m for m in mentions if not m.per_share and m.score >= 0.5]
+    candidates = [m for m in mentions if m.is_amount and m.value >= MIN_PRIMARY_AMOUNT and m.score >= 0.5]
     if not candidates:
         return None
     return max(candidates, key=lambda m: (m.score, -m.start))
@@ -298,11 +336,13 @@ _RECEIVE_PER_SHARE_RE = re.compile(r"(?:right to receive|each (?:\w+ ){0,4}share
 
 
 def choose_offer_price(mentions: list[MoneyMention]) -> MoneyMention | None:
-    per_share = [m for m in mentions if m.per_share]
+    per_share = [m for m in mentions if m.per_share and not m.unit_price]
     for mm in per_share:
         if any(w in mm.context for w in _OFFER_CONTEXT) and not any(w in mm.context for w in _FINANCING_WORDS):
             return mm
     for mm in mentions:
+        if mm.unit_price:
+            continue
         before = mm.context[: max(0, len(mm.context) - 60 - len(mm.raw))]
         if mm.value < 10_000 and _RECEIVE_PER_SHARE_RE.search(before) and not any(w in mm.context for w in _FINANCING_WORDS):
             return mm
@@ -391,7 +431,11 @@ FIRMNESS_PATTERNS: dict[Firmness, re.Pattern[str]] = {
         r"signed (?:a|an) (?:\w+ ){0,3}(?:contract|agreement)|"
         r"(?:has been|was|been) awarded|awarded (?:a|an|the) (?:\w+ )?contract|purchase orders?|firm orders?|"
         r"entente definitive|convention d'arrangement|a obtenu (?:un|une) (?:\w+ )?(?:contrat|commande)|"
-        r"s'est vu (?:octroyer|attribuer)|contrat ferme|commande ferme)\b"
+        r"s'est vu (?:octroyer|attribuer)|contrat ferme|commande ferme|"
+        # accord de fusion SIGNÉ (« Under the terms of the merger agreement, Sanofi will acquire… » : INSM, 24/11)
+        r"(?:under|pursuant to) the (?:terms of the )?(?:merger|arrangement|purchase|combination) agreement|"
+        r"(?:entered|enters|has entered) into (?:a|an) (?:\w+ ){0,3}(?:merger|arrangement|purchase|combination) agreement|"
+        r"agreement and plan of merger)\b"
     ),
 }
 _UP_TO_RE = re.compile(r"(?:up to|jusqu'a|potential(?:ly)?|valeur potentielle|could reach|pourrait atteindre)\s*$")
@@ -437,15 +481,25 @@ _APPROVAL_RES = [
     re.compile(r"\b(?:approbation|autorisation|homologation)\b[^.;:]{0,30}?\b(?:de|par) (?:la |l'|le )?" + _REGULATOR + r"\b"),
     re.compile(r"\b" + _REGULATOR + r"\b[^.;:]{0,30}?\b(?:approuve|autorise|homologue)\w*"),
     re.compile(
-        r"\b(?:receives?|obtains?|secures?|granted|wins?) (?:\w+ ){0,3}(?:ministerial|regulatory|government|provincial|"
-        r"federal|environmental|marketing|conditional|final regulatory) (?:approval|authori[sz]ation|clearance)"
+        r"\b(?:receives?|obtains?|secures?|granted|wins?) (?:\w+ ){0,3}(?:regulatory|marketing|conditional|final regulatory) "
+        r"(?:approval|authori[sz]ation|clearance)"
     ),
     re.compile(r"\b510\(k\) clearance|\bde novo (?:classification|authori[sz]ation)|\bce mark\b"),
-    # juniors minières / énergie : un permis obtenu est une vraie autorisation réglementaire
+]
+# Permis et autorisations ADMINISTRATIVES (juniors minières / énergie) : type PERMIT, à part des approbations de produits.
+# Avant le 26/11 ils étaient comptés comme une approbation FDA, avec le bonus « société sans revenus » (×1,35) :
+# « Refined Energy Receives Provincial Approval for Golden Goose Drone Magnetic Survey » notait 0,74.
+_PERMIT_RES = [
     re.compile(
-        r"\b(?:permits? (?:granted|issued|received|approved)|receives? (?:\w+ ){0,3}permits?\b|"
-        r"environmental (?:approval|assessment certificate)|(?:mining|exploration|operating) (?:permit|licen[cs]e) (?:granted|approved|issued)|"
-        r"obtient (?:\w+ ){0,3}permis|permis (?:octroye|delivre|obtenu))"
+        r"\b(?:receives?|obtains?|secures?|granted|wins?) (?:\w+ ){0,3}(?:ministerial|government|provincial|federal|"
+        r"environmental|state|municipal) (?:approval|authori[sz]ation|clearance)"
+    ),
+    re.compile(
+        r"\b(?:permits? (?:granted|issued|received|approved|renewed)|receives? (?:\w+ ){0,3}permits?\b|permit renewal|"
+        r"environmental (?:approval|assessment certificate)|"
+        r"(?:mining|exploration|operating|drilling|work|water use|land use) (?:permit|licen[cs]e|lease)s? "
+        r"(?:has been |was )?(?:granted|approved|issued|received|renewed)|"
+        r"obtient (?:\w+ ){0,3}permis|permis (?:octroye|delivre|obtenu|renouvele))"
     ),
 ]
 # Contexte qui annule une « approbation » : elle n'a pas (encore) eu lieu, ou c'est un adjectif descriptif.
@@ -459,17 +513,19 @@ _ANNOUNCEMENT_HINT = re.compile(
 )
 
 
-def _find_approval(scope: str, require_announcement: bool) -> str | None:
+def _find_approval(scope: str, require_announcement: bool) -> tuple[EventType, str] | None:
+    """Approbation de produit (REGULATORY_APPROVAL) d'abord, puis permis administratif (PERMIT)."""
     sentences = re.split(r"(?<=[.;!?])\s+", scope) if require_announcement else [scope]
-    for sentence in sentences:
-        if require_announcement and not _ANNOUNCEMENT_HINT.search(sentence):
-            continue
-        for regex in _APPROVAL_RES:
-            for m in regex.finditer(sentence):
-                before = sentence[max(0, m.start() - 60) : m.start()]
-                if _APPROVAL_NEGATIVE_BEFORE.search(before) or _APPROVAL_NEGATIVE_INSIDE.search(m.group(0)):
-                    continue
-                return m.group(0)
+    for event_type, regexes in ((EventType.REGULATORY_APPROVAL, _APPROVAL_RES), (EventType.PERMIT, _PERMIT_RES)):
+        for sentence in sentences:
+            if require_announcement and not _ANNOUNCEMENT_HINT.search(sentence):
+                continue
+            for regex in regexes:
+                for m in regex.finditer(sentence):
+                    before = sentence[max(0, m.start() - 60) : m.start()]
+                    if _APPROVAL_NEGATIVE_BEFORE.search(before) or _APPROVAL_NEGATIVE_INSIDE.search(m.group(0)):
+                        continue
+                    return event_type, m.group(0)
     return None
 
 
@@ -513,12 +569,24 @@ EVENT_PATTERNS: list[tuple[EventType, re.Pattern[str]]] = [
         r"end-of-phase|type [abc] meeting|special protocol assessment|approval pathway|regulatory pathway|"
         r"agreement (?:with the \w+ )?on (?:the )?(?:\w+ ){0,3}(?:design|protocol|pathway)|complete response letter|"
         r"clinical hold|refusal to file|submits? (?:\w+ ){0,3}(?:nda|bla|maa|application)|designation (?:de )?medicament orphelin)\b")),
+    # Résultats d'essai clinique (absents du filtre jusqu'au 26/11 : KYMR +30 % le 23/11 n'aurait jamais été vu).
+    (EventType.CLINICAL_RESULT, re.compile(
+        r"\b(?:top-?line (?:[\w-]+ ){0,3}(?:results?|data|readout)|"
+        r"(?:met|meets|achieved|achieves|hits?|missed|misses|did not meet|fails? to meet|failed to meet) "
+        r"(?:\w+ ){0,3}(?:co-)?primary (?:efficacy )?end ?points?|"
+        r"primary (?:efficacy )?end ?points? (?:was |were )?(?:met|achieved|not met|missed)|"
+        r"(?:positive|negative|mixed|interim|final|statistically significant) (?:[\w-]+ ){0,4}(?:results|data) "
+        r"(?:from|of|in) (?:the |its )?(?:[\w-]+ ){0,6}(?:phase|trial|study)|"
+        r"phase (?:1|2|3|i|ii|iii|1/2|2/3)[ab]? (?:[\w-]+ ){0,4}(?:results|data|readout)|"
+        r"resultats? (?:preliminaires|positifs|principaux|de l'essai)|critere (?:d'evaluation )?principal)\b")),
     # Opérations sans effet économique direct (ou négatif : regroupement d'actions).
     (EventType.CORPORATE_ACTION, re.compile(
         r"\b(?:reverse (?:stock |share )?split|share consolidation|stock split|consolidation of (?:its )?(?:common )?shares|"
         r"changes? (?:its )?(?:corporate )?name|name change|(?:ticker|trading) symbol change|"
         r"to (?:participate|present|speak) (?:in|at)|investor conferences?|healthcare conferences?|fireside chat|"
         r"annual general meeting|notice of (?:annual|special) meeting|declares? (?:\w+ ){0,3}dividend|"
+        # déclaration d'initié (« Peter Marrone Announces Acquisition Of Securities Of Sendero ») et rachat d'actions propres
+        r"acquisition of (?:\w+ ){0,2}securities|early warning|acquisition of own shares|purchase of own shares|"
         r"regroupement (?:des |d')actions|changement de (?:nom|denomination)|participera|conferences? (?:d')?investisseurs)\b")),
     (EventType.ACQUISITION, re.compile(
         r"\b(?:to acquire|acquires?|acquisition of|completes? (?:the )?acquisition|agreement to acquire|"
@@ -550,9 +618,9 @@ _ACQUIRE_ALL_RE = re.compile(
 def _classify_scope(scope: str, *, is_title: bool) -> tuple[EventType, list[str]] | None:
     for i, (event_type, pattern) in enumerate(EVENT_PATTERNS):
         if i == _APPROVAL_SLOT:
-            hit = _find_approval(scope, require_announcement=not is_title)
-            if hit:
-                return EventType.REGULATORY_APPROVAL, [hit]
+            found = _find_approval(scope, require_announcement=not is_title)
+            if found:
+                return found[0], [found[1]]
         m = pattern.search(scope)
         if m:
             return event_type, [m.group(0)]
@@ -563,11 +631,26 @@ def _classify_scope(scope: str, *, is_title: bool) -> tuple[EventType, list[str]
     return None
 
 
+# Titre qui n'annonce qu'un changement de direction : sans cette règle, le classement retombait sur le corps du texte
+# (« Greenfire Resources Announces Management Change » classé ACQUISITION à cause de l'offre déjà en cours).
+_MANAGEMENT_TITLE_RE = re.compile(
+    r"\b(?:appoints?|appointment|names|named|hires|promotes|welcomes|elects?|nomme|nomination)\b[^.]{0,80}?"
+    r"\b(?:ceo|cfo|coo|cto|chief|president|directors?|chair\w*|vice[- ]president|vp|officer|board|treasurer|"
+    r"secretary|pdg|chef|administrat\w*|presidente?)\b|"
+    r"\bmanagement (?:changes?|updates?|transition)\b|\b(?:resigns?|resignation|steps? down|departure|demission\w*)\b"
+)
+
+
 def classify_event(title_folded: str, lead_folded: str) -> tuple[EventType, list[str]]:
-    for scope, is_title in ((title_folded, True), (lead_folded, False)):
-        found = _classify_scope(scope, is_title=is_title)
-        if found:
-            return found
+    found = _classify_scope(title_folded, is_title=True)
+    if found:
+        return found
+    m = _MANAGEMENT_TITLE_RE.search(title_folded)
+    if m:
+        return EventType.CORPORATE_ACTION, [m.group(0)]
+    found = _classify_scope(lead_folded, is_title=False)
+    if found:
+        return found
     return EventType.OTHER, []
 
 
@@ -620,6 +703,10 @@ class DeterministicParse:
     dilution_hits: list[str] = field(default_factory=list)
     event_type: EventType = EventType.OTHER
     event_hits: list[str] = field(default_factory=list)
+    # Rachat : contrepartie en espèces (True), en actions (False) ou inconnue/mixte (None) ; date de clôture visée
+    offer_cash: bool | None = None
+    expected_close_months: float | None = None
+    expected_close_text: str | None = None
 
     def default_currency(self, listing: Listing | None) -> str | None:
         if self.doc_currency:
@@ -630,8 +717,67 @@ class DeterministicParse:
 
 
 LEAD_CHARS = 2500
+FIRMNESS_EXTENDED_CHARS = 8000
 # Événements pour lesquels un prix « par action » est un prix offert aux actionnaires
 OFFER_EVENTS = (EventType.TAKEOVER_TARGET, EventType.MERGER, EventType.SHAREHOLDER_VOTE)
+
+# ---------------------------------------------------------------------------
+# Arbitrage de fusion : contrepartie en espèces ou en actions, date de clôture prévue
+# ---------------------------------------------------------------------------
+# Un écart vers un prix offert EN ESPÈCES se capte en achetant la cible ; une offre EN ACTIONS demanderait aussi de vendre
+# à découvert l'acheteur (hors de portée d'un particulier) : seule la première peut être « sûre ».
+_CASH_DEAL_RE = re.compile(
+    r"\b(?:all[- ]cash|in cash|cash (?:consideration|offer|tender offer|transaction|deal|merger|purchase price)|"
+    r"per (?:common )?share in cash|for cash|en especes|au comptant|en argent comptant)\b"
+)
+_STOCK_DEAL_RE = re.compile(
+    r"\b(?:exchange ratio|stock[- ]for[- ]stock|all[- ]stock|in (?:common )?stock|share exchange|"
+    r"(?:shares?|units?) of (?:\w+ ){1,4}(?:common )?(?:stock|shares) for each|ratio d'echange|en actions de)\b"
+)
+_QUARTER_END = {"first": 3, "1st": 3, "q1": 3, "second": 6, "2nd": 6, "q2": 6, "third": 9, "3rd": 9, "q3": 9, "fourth": 12, "4th": 12, "q4": 12,
+                "premier": 3, "deuxieme": 6, "troisieme": 9, "quatrieme": 12}  # fmt: skip
+_MONTHS = {m: i for i, m in enumerate(
+    "january february march april may june july august september october november december".split(), start=1)}
+_CLOSE_RE = re.compile(
+    r"(?:expected to (?:close|be completed|complete|be consummated|be finalized)|anticipated to close|expects? (?:the transaction )?to close|"
+    r"devrait (?:etre )?(?:conclue?|realisee?|cloturee?|finalisee?)|cloture (?:est )?prevue)"
+    r"[^.;]{0,40}?\b(?P<when>"
+    r"(?P<q>first|second|third|fourth|1st|2nd|3rd|4th|premier|deuxieme|troisieme|quatrieme) (?:calendar |fiscal )?(?:quarter|trimestre)(?: of| de)?(?: calendar| fiscal)? (?P<yq>20\d\d)|"
+    r"(?P<qq>q[1-4]) (?P<yqq>20\d\d)|"
+    r"(?P<h>first|second|premier|deuxieme|1st|2nd) (?:half|semestre)(?: of| de)? (?P<yh>20\d\d)|"
+    r"(?P<pos>early|mid|late|end of|the end of|year[- ]end)[- ]?(?P<yp>20\d\d)|"
+    r"(?P<m>january|february|march|april|may|june|july|august|september|october|november|december)(?: of)? (?P<ym>20\d\d))"
+)
+
+
+def find_expected_close(folded_text: str, pub_year: int | None, pub_month: int | None) -> tuple[float | None, str | None]:
+    """Mois restants jusqu'à la clôture annoncée (« expected to close in the first quarter of 2027 » -> fin mars 2027)."""
+    m = _CLOSE_RE.search(folded_text)
+    if not m or not pub_year or not pub_month:
+        return None, None
+    if m.group("q"):
+        year, month = int(m.group("yq")), _QUARTER_END[m.group("q")]
+    elif m.group("qq"):
+        year, month = int(m.group("yqq")), _QUARTER_END[m.group("qq")]
+    elif m.group("h"):
+        year, month = int(m.group("yh")), 6 if m.group("h") in ("first", "premier", "1st") else 12
+    elif m.group("pos"):
+        year, month = int(m.group("yp")), {"early": 4, "mid": 7}.get(m.group("pos"), 12)
+    else:
+        year, month = int(m.group("ym")), _MONTHS[m.group("m")]
+    months = (year - pub_year) * 12 + (month - pub_month)
+    if not 0 <= months <= 36:
+        return None, None
+    return float(max(months, 1)), m.group("when")
+
+
+def detect_offer_cash(folded_text: str) -> bool | None:
+    cash, stock = bool(_CASH_DEAL_RE.search(folded_text)), bool(_STOCK_DEAL_RE.search(folded_text))
+    if cash and not stock:
+        return True
+    if stock and not cash:
+        return False
+    return None  # mixte (espèces + actions) ou non précisé
 
 
 def parse(news: NewsItem) -> DeterministicParse:
@@ -670,6 +816,14 @@ def parse(news: NewsItem) -> DeterministicParse:
     result.duration_months, result.duration_flags = find_duration(near, pub.year if pub else None, pub.month if pub else None)
 
     result.firmness, result.firmness_hits = detect_firmness(folded_lead, result.primary_money, result.money, text)
+    if result.firmness == Firmness.UNKNOWN:
+        # Les gros communiqués (INSM, 24/11) ouvrent sur des puces promotionnelles : « Under the terms of the merger
+        # agreement » n'arrive qu'au 5 000e caractère. Le texte étendu peut seulement établir DEFINITIVE (si rien de plus
+        # prudent n'y figure), jamais dégrader ce que dit le début du communiqué.
+        extended = fold(strip_boilerplate(text)[:FIRMNESS_EXTENDED_CHARS])
+        firmness, hits = detect_firmness(extended, result.primary_money, result.money, text)
+        if firmness == Firmness.DEFINITIVE:
+            result.firmness, result.firmness_hits = firmness, hits
     result.dilution_hits = sorted({m.group(0) for m in DILUTION_RE.finditer(folded_lead)})
     result.dilution = bool(result.dilution_hits)
 
@@ -692,7 +846,21 @@ def parse(news: NewsItem) -> DeterministicParse:
             if (len(symbol) >= 3 and target.startswith(symbol)) or (len(company_last) >= 4 and target.startswith(company_last)):
                 result.event_type = EventType.TAKEOVER_TARGET
                 result.event_hits.append(m.group(0)[:60])
+    if result.event_type in OFFER_EVENTS and result.offer_price is not None:
+        deal_text = fold(strip_boilerplate(text)[:FIRMNESS_EXTENDED_CHARS])
+        result.offer_cash = detect_offer_cash(deal_text)
+        result.expected_close_months, result.expected_close_text = find_expected_close(
+            deal_text, pub.year if pub else None, pub.month if pub else None
+        )
     return result
+
+
+def ticker_context(news: NewsItem, issuer_pos: int | None, radius: int = 400) -> str:
+    """Titre + texte autour du ticker de l'émetteur : second avis pour la vérification du nom de société."""
+    if issuer_pos is None:
+        return news.title
+    text = news.text
+    return f"{news.title}\n{text[max(0, issuer_pos - radius) : issuer_pos + radius]}"
 
 
 def rules_extraction(det: DeterministicParse, priority: list[str]) -> Extraction:

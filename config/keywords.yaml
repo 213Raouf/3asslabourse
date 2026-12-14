@@ -1,5 +1,10 @@
 # Filtre gratuit de premier niveau (titre + résumé RSS), insensible à la casse et aux accents.
 
+# Même fenêtre de lecture pour tous les fils : TheNewswire met le communiqué ENTIER dans son résumé RSS et passait
+# presque tout le filtre via « subject to TSXV approval » / « shareholders of record » (49 sur 64 du 24 au 26/11,
+# aucune n'ayant fait de hausse échangeable). Les autres fils ne livrent que 190 à 500 caractères.
+summary_chars: 600
+
 triggers:
   # anglais
   - contract
@@ -25,6 +30,16 @@ triggers:
   - record
   - halt
   - selected
+  # résultats d'essais cliniques : invisibles avant le 26/11 (KYMR +30 % le 23/11, SLS +156 %, PEPG +93 %...).
+  # Ils sont notés CLINICAL_RESULT (niveau C) : mesurés pour calibrer, pas encore alertés (voir thresholds.yaml).
+  - topline
+  - top-line
+  - primary endpoint
+  - pivotal
+  - interim analysis
+  - phase 2b
+  - phase 3
+  - phase iii
   # français
   - contrat
   - commande
@@ -37,6 +52,8 @@ triggers:
   - approbation
   - homologation
   - record
+  - resultats preliminaires
+  - critere principal
 
 # Signaux de dilution : n'activent pas l'alerte, mais pénalisent le score.
 dilution:
