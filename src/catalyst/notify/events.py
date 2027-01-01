@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+from urllib.parse import urlsplit
 
 from catalyst.events.extract import EventKind
 from catalyst.models import MarketData
@@ -61,7 +62,8 @@ def build_event_message(event: dict, days_left: int, trend: Trend, md: MarketDat
     name = f" · {md.long_name}" if md.long_name else ""
     cap = f"\nCapitalisation {fmt_money(md.market_cap, md.quote_currency)}" if md.market_cap else ""
     early = " L'annonce peut sortir à tout moment avant cette date." if event["by"] else ""
-    source = source_label(event["source"] or "")
+    manual = event["source"] == "config/events.yaml" and event["url"]
+    source = urlsplit(event["url"]).netloc.removeprefix("www.") if manual else source_label(event["source"] or "")
     link = f"[{source}]({event['url']})" if event["url"] else source
     embed = {
         "title": _trim(f"{'⏰ RAPPEL' if reminder else '📅 À VENIR'} — {symbol}{name}", 256),

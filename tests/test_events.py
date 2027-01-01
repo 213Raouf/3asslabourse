@@ -164,7 +164,7 @@ async def test_manual_event_and_sunday_agenda(setup):
     await pipe.events.tick(force=True)
     agendas = [m["content"] for m in rec.sent if "Agenda" in m.get("content", "")]
     assert len(agendas) == 1 and "≤ mer. 6 janvier — ⭐ **FRMI**" in agendas[0]
-    assert len(_events(rec)) == 1
+    assert len(_events(rec)) == 1 and "À VENIR" in _events(rec)[0]  # 1er message, même à J-3 : pas un « rappel »
 
 
 async def test_sec_filing_exhibit_is_read(cfg):

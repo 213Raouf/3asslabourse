@@ -161,7 +161,8 @@ class EventRadar:
                 log.warning("radar d'événements : plafond quotidien atteint, suite demain")
                 break
             days_left = (date.fromisoformat(row["day"]) - today).days
-            stage = self._stage(days_left, self.db.event_stages(row["id"], channel))
+            done = self.db.event_stages(row["id"], channel)
+            stage = self._stage(days_left, done)
             if stage is None or self._retry_at.get(row["id"], now) > now:
                 continue
             symbol = row["symbol"]
@@ -176,7 +177,7 @@ class EventRadar:
                 self._retry_at[row["id"]] = now + timedelta(hours=12)
                 continue
             trend = compute_trend(md.daily_bars())
-            messages = build_event_message(dict(row), days_left, trend, md, reminder=stage != "NEW")
+            messages = build_event_message(dict(row), days_left, trend, md, reminder=bool(done))
             ok, err = await self.notifier.send(messages)
             self.db.insert_alert(
                 score_id=None, news_id=None, kind="event", tier=None, channel=channel, t_alert=now, latency_seconds=None,
