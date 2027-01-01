@@ -200,13 +200,25 @@ class AnthropicAnalystConfig(BaseModel):
     timeout_seconds: float = 240.0
 
 
+class ClaudeCodeConfig(BaseModel):
+    """Claude Code installé et connecté sur ce PC : utilise le forfait Claude, sans clé API. Ignoré s'il n'est pas installé."""
+
+    enabled: bool = True
+    command: str = "claude"  # ou le chemin complet
+    requests_per_minute: float = 0.0
+    max_concurrency: int = 1
+    models: dict[str, str] = Field(default_factory=lambda: {"triage": "haiku", "research": "sonnet", "analyst": "sonnet"})
+    effort: dict[str, str] = Field(default_factory=lambda: {"triage": "low", "research": "low", "analyst": "medium"})
+    timeout_seconds: float = 180.0
+
+
 class AnalystConfig(BaseModel):
     """Workflow d'analyse IA en 3 agents (filtre -> recherche -> analyste). Ne change JAMAIS le niveau A/B/C."""
 
     enabled: bool = True
     # Ordre de préférence : le premier fournisseur utilisable est le principal, les suivants servent de secours
     # (quota du jour épuisé, service indisponible après les nouvelles tentatives).
-    providers: list[str] = Field(default_factory=lambda: ["gemini", "anthropic"])
+    providers: list[str] = Field(default_factory=lambda: ["claude_code", "gemini", "anthropic"])
     min_tier: str = "B"
     triage: bool = True  # agent 1 : écarte le bruit avant de dépenser les appels coûteux (les alertes A passent toujours)
     research: bool = True  # agent 2 : recherche web (seulement si un fournisseur la propose)
@@ -214,6 +226,7 @@ class AnalystConfig(BaseModel):
     max_tokens: int = 16000
     dossier_timeout_seconds: float = 25.0
     retry: RetryConfig = Field(default_factory=RetryConfig)
+    claude_code: ClaudeCodeConfig = Field(default_factory=ClaudeCodeConfig)
     gemini: GeminiConfig = Field(default_factory=GeminiConfig)
     anthropic: AnthropicAnalystConfig = Field(default_factory=AnthropicAnalystConfig)
 

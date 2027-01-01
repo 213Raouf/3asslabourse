@@ -77,7 +77,7 @@ system:
 # (signe, interprétation, gestion typique, pièges). Ne modifie jamais le niveau A/B/C (score déterministe, rejouable).
 analyst:
   enabled: true
-  providers: [gemini, anthropic]   # le 1er utilisable = principal ; les suivants = secours (quota épuisé, panne)
+  providers: [claude_code, gemini, anthropic]   # le 1er utilisable = principal ; les suivants = secours (quota épuisé, panne)
   min_tier: B                      # analyse les alertes A et B
   triage: true                     # agent 1 : écarte le bruit (les alertes A passent toujours)
   research: true                   # agent 2 : recherche web, SEULEMENT si un fournisseur la propose
@@ -90,6 +90,13 @@ analyst:
     base_delay_seconds: 2
     max_wait_seconds: 90
     total_deadline_seconds: 300
+  claude_code:                     # Claude Code sur ce PC, connecté au forfait : aucune clé (ignoré s'il n'est pas installé)
+    enabled: true
+    command: claude                # ou le chemin complet
+    max_concurrency: 1
+    models: {triage: haiku, research: sonnet, analyst: sonnet}   # opus possible, mais use le forfait plus vite
+    effort: {triage: low, research: low, analyst: medium}
+    timeout_seconds: 180
   gemini:                          # clé : GEMINI_API_KEY
     enabled: true
     requests_per_minute: 5         # on reste SOUS la limite par minute ; vérifier la vôtre : aistudio.google.com/rate-limit

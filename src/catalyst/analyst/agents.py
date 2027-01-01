@@ -453,12 +453,12 @@ def build_analyst(cfg: AnalystConfig, db: Database) -> AnalystWorkflow | None:
         backend = build_backend(name, cfg)
         if backend is None:
             continue
-        pcfg = cfg.gemini if name == "gemini" else cfg.anthropic
+        pcfg = {"claude_code": cfg.claude_code, "gemini": cfg.gemini}.get(name, cfg.anthropic)
         providers.append(
             (backend, Gateway(name, requests_per_minute=pcfg.requests_per_minute, max_concurrency=pcfg.max_concurrency, retry=cfg.retry))
         )
     if not providers:
-        log.warning("analyste IA inactif : aucun fournisseur utilisable (clés GEMINI_API_KEY / ANTHROPIC_API_KEY absentes)")
+        log.warning("analyste IA inactif : aucun fournisseur utilisable (ni Claude Code, ni GEMINI_API_KEY, ni ANTHROPIC_API_KEY)")
         return None
     log.info(
         "analyste IA actif : %s (principal : %s)%s",

@@ -224,7 +224,7 @@ async def cmd_ai_check(cfg: AppConfig, args: argparse.Namespace) -> int:
     db = Database(args.db or cfg.settings.database_path)
     workflow = build_analyst(cfg.settings.analyst, db)
     if workflow is None:
-        print("✗ aucun fournisseur IA utilisable : renseigner GEMINI_API_KEY (ou ANTHROPIC_API_KEY) dans .env")
+        print("✗ aucun fournisseur IA utilisable : installer Claude Code et s'y connecter, ou renseigner GEMINI_API_KEY dans .env")
         return 1
     status = 0
     for provider, model, ok, note in await workflow.self_test():

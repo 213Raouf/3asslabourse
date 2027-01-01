@@ -379,6 +379,16 @@ def gemini_api_key() -> str | None:
 def build_backend(name: str, cfg: AnalystConfig) -> LLMBackend | None:
     """Renvoie le backend prêt à l'emploi, ou None (désactivé, clé absente, SDK absent) en le disant clairement dans le journal."""
     try:
+        if name == "claude_code":
+            if not cfg.claude_code.enabled:
+                return None
+            from catalyst.analyst.claude_code import ClaudeCodeBackend, find_claude
+
+            executable = find_claude(cfg.claude_code.command)
+            if executable is None:
+                log.info("analyste IA : Claude Code inactif (commande `%s` introuvable)", cfg.claude_code.command)
+                return None
+            return ClaudeCodeBackend(cfg, executable)
         if name == "gemini":
             if not cfg.gemini.enabled:
                 return None
@@ -400,5 +410,5 @@ def build_backend(name: str, cfg: AnalystConfig) -> LLMBackend | None:
     except Exception as exc:  # noqa: BLE001 — configuration invalide : le bot doit tourner sans analyse IA
         log.warning("analyste IA : %s désactivé (%r)", name, exc)
         return None
-    log.warning("analyste IA : fournisseur inconnu %r (attendu : gemini, anthropic)", name)
+    log.warning("analyste IA : fournisseur inconnu %r (attendu : claude_code, gemini, anthropic)", name)
     return None

@@ -43,7 +43,7 @@ python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 ```
 
-Optionnel, pour l'analyste IA (Gemini et/ou Claude) et l'extracteur Claude :
+Optionnel, pour l'analyste IA par API (Gemini et/ou Claude ; inutile avec Claude Code) et l'extracteur Claude :
 
 ```bash
 .venv/bin/pip install -e ".[llm]"
@@ -131,7 +131,7 @@ Tout est enregistré, mais seuls les événements **majeurs** alertent (`events/
 - et soit une décision réglementaire datée (FDA…) pour une société de 20 G$ ou moins ;
 - soit un contrat, une audience ou une date limite dont le montant pèse au moins 5 % de la société, ou 1 G$ ;
 - soit un contrat ou une condition **sans montant** que l'IA juge majeur (10 avis par jour au plus, un seul appel au modèle
-  léger par événement ; fournisseurs de la section `analyst`, donc gratuit avec Gemini). Sans clé d'IA, le bot se sert des
+  léger par événement ; fournisseurs de la section `analyst`, donc sans clé avec Claude Code, ou gratuit avec Gemini). Sans IA, le bot se sert des
   contrats passés : majeur si l'action y a bougé d'au moins 1,5 fois un jour normal (médiane sur 3 annonces ou plus).
 
 Pour un contrat ou une date limite, l'alerte montre aussi les **contrats passés** de la société (titres de Google
@@ -175,8 +175,16 @@ dossier (code, 0 appel IA) ─► ① FILTRE ─► ② CHERCHEUR ─► ③ ANA
 
 | | Clé dans `.env` | Recherche web | Remarques |
 |---|---|---|---|
+| **Claude Code** | aucune : `claude` installé sur ce PC et connecté | non | passe par le forfait Claude ; compte dans ses limites d'utilisation |
 | **Gemini** | `GEMINI_API_KEY` ([AI Studio](https://aistudio.google.com/api-keys)) | non sur le plan gratuit (`gemini.google_search: true` avec la facturation) | plan gratuit : limites par minute **et** par jour, par modèle |
 | **Claude** | `ANTHROPIC_API_KEY` | oui | secours ou principal |
+
+**Claude Code sans clé API.** Installer [Claude Code](https://code.claude.com/docs/en/setup), lancer `claude` une fois pour se
+connecter avec le compte du forfait, puis `catalyst ai-check`. Le bot lance alors `claude -p` tout seul, un appel à la fois :
+- une `ANTHROPIC_API_KEY` du `.env` n'est jamais transmise à Claude Code (elle passerait avant le forfait et serait facturée) ;
+- Claude n'a aucun outil : il lit le texte envoyé et répond, sans accès aux fichiers, aux commandes ni au web ;
+- limite du forfait atteinte ou connexion expirée : Gemini, puis l'API Claude si leurs clés existent, prennent le relais et le bot
+  réessaie Claude Code une heure plus tard. Retirer `anthropic` de `analyst.providers` exclut tout appel payant.
 
 **Limites de débit (plan gratuit Gemini)** : une limite par minute ne fait jamais planter le bot.
 1. **Cadence proactive** : `gemini.requests_per_minute` (5 par défaut, à ajuster d'après [aistudio.google.com/rate-limit](https://aistudio.google.com/rate-limit)) : les appels sont espacés pour rester sous la limite ; un 429 réduit la cadence de moitié, elle remonte ensuite.
@@ -298,11 +306,11 @@ src/catalyst/
   events/               radar d'événements à venir (dates futures, rappels, agenda)
   quant/                ATR, RVOL, mesures pré-annonce, matérialité, priced-in, score A/B/C
   notify/               Discord (verdict + 4 feux, suivi, pré-alerte halt), prompt Grok, mise en forme française
-  analyst/              workflow IA à 3 agents (filtre, chercheur, analyste) ; backends Gemini et Claude ; gateway (limites de débit, retries) ; dossier de données
+  analyst/              workflow IA à 3 agents (filtre, chercheur, analyste) ; backends Claude Code, Gemini et Claude ; gateway (limites de débit, retries) ; dossier de données
   outcomes/             suivi des résultats, rapport
   backtest/             rejeu des seuils
   pipeline.py, cli.py   orchestrateur et ligne de commande
-tests/                  243 tests hors-ligne (+ fixtures/golden)
+tests/                  254 tests hors-ligne (+ fixtures/golden)
 examples/               communiqué et données de marché fictifs pour la démo
 ```
 
