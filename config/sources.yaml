@@ -12,6 +12,10 @@ request_timeout_seconds: 15
 max_item_age_hours: 36
 user_agent: "catalyst-radar/0.1 (prototype de recherche)"
 
+# Titres Benzinga en direct, avec les clés Alpaca du compte démo (.env). Un média, pas l'annonce officielle : ils n'alertent pas.
+# Le bot relit aussitôt les fils officiels, et `catalyst speed` mesure l'avance de Benzinga sur eux.
+benzinga_stream: true
+
 feeds:
   # Cision Canada (CNW) — principal fil pour TSX / TSXV. Les avis de halt CIRO y passent aussi.
   - name: cnw_en

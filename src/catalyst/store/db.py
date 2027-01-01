@@ -103,6 +103,17 @@ CREATE TABLE IF NOT EXISTS timings (
     PRIMARY KEY (news_id, stage)
 );
 
+-- Titres Benzinga reçus en direct : à part, car ce ne sont pas des annonces officielles
+CREATE TABLE IF NOT EXISTS headlines (
+    id          INTEGER NOT NULL,   -- numéro Benzinga
+    symbol      TEXT NOT NULL,      -- une ligne par société citée
+    title       TEXT NOT NULL,
+    url         TEXT,
+    created_at  TEXT NOT NULL,
+    t_seen      TEXT NOT NULL,
+    PRIMARY KEY (symbol, id)
+);
+
 -- Voie rapide : décision prise dans le même appel IA que la validation, reprise telle quelle par le trade démo
 CREATE TABLE IF NOT EXISTS decisions (
     score_id  INTEGER PRIMARY KEY REFERENCES scores(id),
@@ -410,6 +421,15 @@ class Database:
         """Première fois seulement : un suivi ne réécrit pas le chronomètre de l'alerte."""
         if news_id is not None:
             self._insert("INSERT OR IGNORE INTO timings (news_id, stage, at) VALUES (?,?,?)", (news_id, stage, iso(at)))
+
+    def insert_headline(self, headline_id: int, symbols: list[str], title: str, url: str | None, created_at: str, t_seen: datetime) -> bool:
+        """Faux si le titre est déjà connu (Benzinga renvoie un article à chaque modification : la première heure compte)."""
+        cur = self.conn.executemany(
+            "INSERT OR IGNORE INTO headlines (id, symbol, title, url, created_at, t_seen) VALUES (?,?,?,?,?,?)",
+            [(headline_id, symbol.upper(), title, url, created_at, iso(t_seen)) for symbol in symbols],
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def save_decision(self, score_id: int, data: str, price: float | None, at: datetime) -> None:
         self._insert("INSERT OR REPLACE INTO decisions (score_id, data, price, at) VALUES (?,?,?,?)", (score_id, data, price, iso(at)))

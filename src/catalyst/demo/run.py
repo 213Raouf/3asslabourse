@@ -13,6 +13,7 @@ from catalyst.demo.agent import decide
 from catalyst.demo.broker import AlpacaPaperBroker, BrokerError
 from catalyst.demo.store import BotReader, TradeStore
 from catalyst.demo.trader import DemoTrader
+from catalyst.ingest.stream import NewsStream
 from catalyst.market.yf import YFinanceProvider
 
 log = logging.getLogger(__name__)
@@ -58,4 +59,9 @@ async def check_demo(cfg: AppConfig) -> int:
             return 1
     blocked = account.get("trading_blocked") or account.get("account_blocked")
     print(f"{'✗ compte bloqué' if blocked else '✓ compte démo connecté'} : {float(account['equity']):,.0f} $ fictifs, marché {'ouvert' if is_open else 'fermé'}")
+    try:
+        await NewsStream(cfg.alpaca_paper_keys, lambda headline: None).check()
+        print("✓ flux Benzinga en direct : connecté")
+    except Exception as exc:  # noqa: BLE001 — complément facultatif : le compte démo peut marcher sans lui
+        print(f"✗ flux Benzinga en direct : {exc} (si `catalyst run` tourne, l'arrêter d'abord : une seule connexion est permise)")
     return int(bool(blocked))

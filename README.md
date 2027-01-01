@@ -228,6 +228,10 @@ presse : toujours la voie normale.
 .venv/bin/catalyst speed
 ```
 
+**Benzinga en direct.** Avec les clés Alpaca du compte démo, le bot reçoit aussi les titres de Benzinga à la seconde où Alpaca les
+envoie (`benzinga_stream` dans `sources.yaml`). C'est un média, pas l'annonce officielle : un titre Benzinga n'alerte pas et ne se trade pas.
+Il fait relire aussitôt les fils officiels, et `catalyst speed` mesure son avance sur eux.
+
 **Ce qui limite la vitesse.** Mesuré le 1er janvier 2027 : le code prend quelques millisecondes par nouvelle, Yahoo environ 0,5 s et l'IA
 plusieurs secondes (à mesurer sur ton PC). Changer de langage ne ferait donc rien gagner de visible. Le plus gros retard vient des flux
 gratuits, servis depuis un cache d'une minute ou plus : seul un flux de nouvelles en direct peut le réduire.

@@ -26,6 +26,7 @@ from catalyst.ingest.dedupe import Deduplicator
 from catalyst.ingest.edgar import EdgarClient
 from catalyst.ingest.keywords import KeywordFilter, KeywordResult
 from catalyst.ingest.rss import FeedPoller, fetch_full_text
+from catalyst.ingest.stream import Headline, NewsStream
 from catalyst.market.base import MarketDataProvider
 from catalyst.market.fx import FxRates
 from catalyst.market.halts import HaltRegistry, parse_halt_notice
@@ -79,6 +80,7 @@ log = logging.getLogger(__name__)
 
 RESUME_SETTLE_MINUTES = 5  # après la levée d'un halt, attendre les premières transactions avant le suivi
 LOOP_SECONDS = 1.0
+FAST_FEEDS = ("prnewswire", "globenewswire_public", "cnw_en")  # relus dès qu'un titre Benzinga arrive
 MAX_PARALLEL = 6  # nouvelles analysées en même temps : au-delà, Yahoo limite le débit
 PRESS_GRACE_SECONDS = 3.0  # voie rapide : attente de Google Actualités une fois la réponse de l'IA reçue
 LIST_CANDIDATES = 12  # titres soumis à l'IA pour la liste du soir
@@ -215,6 +217,14 @@ class Pipeline:
         if result.status not in ("SKIPPED", NewsStatus.FILTERED, NewsStatus.DUPLICATE):
             log.info("%s : %s", result.status, item.title[:90])
 
+    def on_headline(self, headline: Headline) -> None:
+        """Titre Benzinga : noté pour mesurer son avance, et les flux officiels sont relus au prochain tour de boucle (1 s au plus)."""
+        if headline.symbols and self.db.insert_headline(
+            headline.id, headline.symbols, headline.headline, headline.url, headline.created_at, self.clock()
+        ):  # fmt: skip
+            for name in FAST_FEEDS:
+                self._next_run.pop(f"flux {name}", None)
+
     async def _refresh_us_halts(self) -> None:
         halts = self.cfg.sources.halts
         if halts.enabled and halts.nasdaq_rss and await self.halts.refresh_us(self.http, halts.nasdaq_rss):
@@ -267,6 +277,8 @@ class Pipeline:
         interval = self.cfg.sources.poll_interval_seconds
         feeds = [f for f in self.cfg.sources.feeds if f.enabled and f.url]
         await self.announce_start()
+        if self.cfg.sources.benzinga_stream and self.cfg.alpaca_paper_keys:
+            self._start("flux Benzinga", NewsStream(self.cfg.alpaca_paper_keys, self.on_headline).run_forever)
         try:
             while True:
                 await self._safely("avis de reprise", self.check_gap)

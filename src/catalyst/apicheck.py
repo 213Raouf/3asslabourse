@@ -10,12 +10,15 @@ import asyncio
 from dataclasses import dataclass
 
 import httpx
+from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
 
 from catalyst.config import AppConfig, FeedConfig
 from catalyst.demo.broker import PAPER_URL
 from catalyst.events.history import NEWS_URL
 from catalyst.ingest.edgar import TICKERS_URL, sec_user_agent
 from catalyst.ingest.rss import FeedPoller, parse_feed
+from catalyst.ingest.stream import URL as STREAM_URL
 
 YAHOO_URL = "https://query1.finance.yahoo.com/v8/finance/chart/AAPL?range=5d&interval=1d"
 SEC_SEARCH_URL = "https://efts.sec.gov/LATEST/search-index?q=%22PDUFA%22&forms=8-K"
@@ -80,6 +83,7 @@ async def check_apis(cfg: AppConfig, http: httpx.AsyncClient) -> list[ApiStatus]
         _check_json(http, "sec_recherche", SEC_SEARCH_URL, "hits", sec),
         _check_json(http, "yahoo_cours", YAHOO_URL, "chart", "Mozilla/5.0"),
         _check_paper(http),
+        _check_stream(),
     ]
     try:
         return list(await asyncio.gather(*checks))
@@ -94,6 +98,16 @@ async def _check_paper(http: httpx.AsyncClient) -> ApiStatus:
     except httpx.HTTPError as exc:
         return _failure("alpaca_demo", exc)
     return ApiStatus("alpaca_demo", "OK" if resp.status_code == 401 else verdict(resp.status_code), f"HTTP {resp.status_code}")
+
+
+async def _check_stream() -> ApiStatus:
+    """Sans clé, le serveur salue par « connected » : le flux existe."""
+    try:
+        async with connect(STREAM_URL) as ws:
+            hello = await asyncio.wait_for(ws.recv(), 10)
+    except (WebSocketException, OSError, TimeoutError) as exc:
+        return _failure("benzinga_direct", exc)
+    return ApiStatus("benzinga_direct", "OK" if "connected" in hello else "GONE", str(hello)[:80])
 
 
 async def _check_halts(http: httpx.AsyncClient, url: str) -> ApiStatus:

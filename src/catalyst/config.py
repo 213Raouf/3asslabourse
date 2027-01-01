@@ -40,6 +40,7 @@ class SourcesConfig(BaseModel):
     max_item_age_hours: float = 0.0
     feeds: list[FeedConfig] = Field(default_factory=list)
     halts: HaltsConfig = Field(default_factory=HaltsConfig)
+    benzinga_stream: bool = True  # flux en direct d'Alpaca : seulement si ses clés sont dans .env (voir ingest/stream.py)
 
 
 class KeywordConfig(BaseModel):
