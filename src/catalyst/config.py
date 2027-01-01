@@ -283,6 +283,26 @@ class PaperConfig(BaseModel):
     risk_budget_usd: float = 100.0
 
 
+class DemoConfig(BaseModel):
+    """Trades démo (argent fictif). Inactif sans clés ALPACA_PAPER_KEY / ALPACA_PAPER_SECRET."""
+
+    enabled: bool = True
+    database_path: str = "data/trades_demo.db"
+    interval_seconds: int = 60
+    risk_usd: float = 100.0
+    max_position_usd: float = 5000.0
+    max_open: int = 10
+    max_decisions_per_day: int = 10
+    stop_atr: float = 1.5
+    reward_ratio: float = 2.0
+    max_slippage_pct: float = 1.0
+    after_open_minutes: int = 5
+    entry_window_minutes: int = 30
+    fill_timeout_minutes: int = 10
+    before_close_minutes: int = 10
+    max_quote_age_minutes: int = 15
+
+
 class Settings(BaseModel):
     database_path: str = "data/catalyst.db"
     extractor: ExtractorConfig = Field(default_factory=ExtractorConfig)
@@ -297,6 +317,7 @@ class Settings(BaseModel):
     scanner: ScannerConfig = Field(default_factory=ScannerConfig)
     system: SystemConfig = Field(default_factory=SystemConfig)
     events: EventsConfig = Field(default_factory=EventsConfig)
+    demo: DemoConfig = Field(default_factory=DemoConfig)
 
 
 class MaterialityConfig(BaseModel):
@@ -499,6 +520,11 @@ class AppConfig(BaseModel):
     @property
     def discord_webhook_url(self) -> str | None:
         return os.environ.get("DISCORD_WEBHOOK_URL") or None
+
+    @property
+    def alpaca_paper_keys(self) -> tuple[str, str] | None:
+        key, secret = os.environ.get("ALPACA_PAPER_KEY"), os.environ.get("ALPACA_PAPER_SECRET")
+        return (key, secret) if key and secret else None
 
     @property
     def ollama_base_url(self) -> str:
