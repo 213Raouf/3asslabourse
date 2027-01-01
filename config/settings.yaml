@@ -146,3 +146,16 @@ outcomes:
 paper:
   # Risque maximal par position en paper trading (sert au calcul de la taille suggérée).
   risk_budget_usd: 100
+
+# Trades démo : un agent IA trade les nouvelles ALERTÉES sur un compte fictif Alpaca, pour mesurer leur qualité.
+# Inactif tant que ALPACA_PAPER_KEY et ALPACA_PAPER_SECRET manquent dans .env. Bloc séparé : aucune alerte ne change.
+demo:
+  enabled: true
+  risk_usd: 100               # perte visée si le stop est touché, la même pour chaque trade
+  max_position_usd: 5000
+  max_open: 10                # trades ouverts en même temps
+  max_decisions_per_day: 10   # appels à l'IA par jour (comptent dans le forfait Claude Code)
+  stop_atr: 1.5               # stop à 1,5 fois la variation quotidienne normale du titre
+  reward_ratio: 2             # objectif à 2 fois le risque
+  max_slippage_pct: 1         # prix limite d'entrée : 1 % de plus que le cours au maximum
+  after_open_minutes: 5       # nouvelle reçue hors séance : entrée 5 minutes après l'ouverture

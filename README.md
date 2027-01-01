@@ -157,6 +157,32 @@ Limites : les dépôts canadiens (SEDAR+) ne sont pas
 lus, seulement les communiqués. Une réunion annoncée seulement dans un journal local s'ajoute à la main dans
 `config/events.yaml`.
 
+### 🧪 Trades démo : les nouvelles valent-elles le coup ?
+
+Un agent IA lit chaque nouvelle **alertée** et décide d'acheter, de vendre à découvert ou de passer, avec une note de qualité
+sur 100. L'ordre part sur un compte **fictif** [Alpaca](https://docs.alpaca.markets/us/docs/paper-trading), avec un stop et un objectif.
+
+Le bloc (`src/catalyst/demo/`) est séparé : il lit la base du bot en lecture seule, écrit dans `data/trades_demo.db`, n'envoie
+rien sur Discord et ne démarre pas sans clés. L'adresse du serveur démo est fixée dans le code : aucun ordre réel n'est possible.
+
+1. Créer un compte « Paper Only » chez Alpaca (un courriel suffit) et générer les clés API du compte démo.
+2. Les mettre dans `.env` : `ALPACA_PAPER_KEY` et `ALPACA_PAPER_SECRET`.
+3. Vérifier, puis relancer le bot :
+
+```bash
+.venv/bin/catalyst demo check
+.venv/bin/catalyst run
+.venv/bin/catalyst demo report
+```
+
+- **Entrée** : tout de suite en séance, sinon 5 minutes après l'ouverture suivante. Prix limite, annulé après 10 minutes.
+- **Taille** : même risque pour chaque trade (100 $), 5 000 $ au plus. Ces règles sont fixes, l'IA ne les choisit pas.
+- **Sortie** : stop, objectif, ou fin de la durée prévue par l'agent (séance, lendemain, 5 séances). Stop et objectif restent
+  actifs chez Alpaca si le PC s'éteint ; la sortie à la fin de la durée demande que le bot tourne.
+- **Limites** : titres américains seulement (une société canadienne est tradée si elle cite aussi une cotation américaine). Le compte
+  fictif ignore les frais et l'effet de l'ordre sur le prix : les vrais résultats seraient un peu moins bons. Il faut au moins 30
+  trades fermés avant de conclure quoi que ce soit.
+
 ### L'analyste IA : 3 agents plutôt qu'une requête
 
 ```
@@ -307,6 +333,7 @@ src/catalyst/
   quant/                ATR, RVOL, mesures pré-annonce, matérialité, priced-in, score A/B/C
   notify/               Discord (verdict + 4 feux, suivi, pré-alerte halt), prompt Grok, mise en forme française
   analyst/              workflow IA à 3 agents (filtre, chercheur, analyste) ; backends Claude Code, Gemini et Claude ; gateway (limites de débit, retries) ; dossier de données
+  demo/                 trades démo sur compte fictif (agent, courtier Alpaca paper, rapport)
   outcomes/             suivi des résultats, rapport
   backtest/             rejeu des seuils
   pipeline.py, cli.py   orchestrateur et ligne de commande

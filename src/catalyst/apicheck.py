@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import httpx
 
 from catalyst.config import AppConfig, FeedConfig
+from catalyst.demo.broker import PAPER_URL
 from catalyst.events.history import NEWS_URL
 from catalyst.ingest.edgar import TICKERS_URL, sec_user_agent
 from catalyst.ingest.rss import FeedPoller, parse_feed
@@ -78,11 +79,21 @@ async def check_apis(cfg: AppConfig, http: httpx.AsyncClient) -> list[ApiStatus]
         _check_json(http, "sec_tickers", TICKERS_URL, None, sec),
         _check_json(http, "sec_recherche", SEC_SEARCH_URL, "hits", sec),
         _check_json(http, "yahoo_cours", YAHOO_URL, "chart", "Mozilla/5.0"),
+        _check_paper(http),
     ]
     try:
         return list(await asyncio.gather(*checks))
     finally:
         await poller.aclose()
+
+
+async def _check_paper(http: httpx.AsyncClient) -> ApiStatus:
+    """Sans clé, un refus d'accès (401) est la bonne réponse : l'API existe."""
+    try:
+        resp = await http.get(f"{PAPER_URL}/v2/account")
+    except httpx.HTTPError as exc:
+        return _failure("alpaca_demo", exc)
+    return ApiStatus("alpaca_demo", "OK" if resp.status_code == 401 else verdict(resp.status_code), f"HTTP {resp.status_code}")
 
 
 async def _check_halts(http: httpx.AsyncClient, url: str) -> ApiStatus:

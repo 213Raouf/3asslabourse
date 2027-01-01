@@ -108,9 +108,16 @@ async def cmd_run(cfg: AppConfig, args: argparse.Namespace) -> int:
 
         if cfg.settings.system.keep_awake and prevent_sleep():
             log.info("anti-veille actif : Windows ne mettra pas le PC en veille automatique tant que le bot tourne")
+        demo = None
+        if not args.dry_run and not args.no_ai:
+            from catalyst.demo.run import start_demo
+
+            demo = start_demo(cfg, db.path)
         try:
             await pipeline.run_forever()
         finally:
+            if demo is not None:
+                demo.cancel()
             allow_sleep()
     return 0
 
@@ -214,6 +221,22 @@ async def cmd_inject(cfg: AppConfig, args: argparse.Namespace) -> int:
         print(f"Rejeté : {result.catalyst.reject_reason}")
     if result.score and not result.alerted:
         print("Raisons : " + ("; ".join(result.score.reasons) or "—"))
+    return 0
+
+
+async def cmd_demo(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """Trades démo : vérifie la connexion au compte fictif, ou affiche les résultats."""
+    from catalyst.demo.report import demo_report
+    from catalyst.demo.run import check_demo
+
+    if args.action == "check":
+        return await check_demo(cfg)
+    text = demo_report(cfg.settings.demo.database_path, args.db or cfg.settings.database_path)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"rapport écrit : {args.out}")
+    else:
+        print(text)
     return 0
 
 
@@ -337,6 +360,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("ai-check", help="teste les fournisseurs IA (clé, modèles, format de sortie) avec un appel minimal")
 
+    p = sub.add_parser("demo", help="trades démo (argent fictif) : « check » teste le compte, « report » montre les résultats")
+    p.add_argument("action", choices=["check", "report"])
+    p.add_argument("--out", help="écrit le rapport dans un fichier Markdown")
+
     p = sub.add_parser("track", help="mesure les résultats arrivés à échéance")
     p.add_argument("--market-json")
 
@@ -390,6 +417,7 @@ def main(argv: list[str] | None = None) -> int:
         "check-feeds": cmd_check_feeds,
         "inject": cmd_inject,
         "ai-check": cmd_ai_check,
+        "demo": cmd_demo,
         "track": cmd_track,
         "report": cmd_report,
         "audit": cmd_audit,
