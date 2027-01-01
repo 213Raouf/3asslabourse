@@ -55,7 +55,8 @@ _BY_RE = re.compile(r"(?:\bby|no later than|on or before|\bbefore|prior to|\bunt
 _NOISE_RE = re.compile(
     r"dividend|dividende|distribution payable|replay|rediffusion|archived|holders? of record|record date|warrants?\b|notes due|"
     r"fiscal year end|year end(?:ed|ing)|quarter end(?:ed|ing)|exercice (?:clos|se terminant)|hold period|stock options?|"
-    r"lead plaintiff|maturity|maturing|interest payment|registration (?:fee|deadline)|early.bird"
+    r"lead plaintiff|class action|securities fraud|severance|separation date|employment agreement|revocation right|"
+    r"maturity|maturing|interest payment|registration (?:fee|deadline)|early.bird"
 )
 # Ordre = priorité : une phrase « vote … to approve the merger agreement » est un VOTE, pas une signature.
 _KINDS: list[tuple[EventKind, re.Pattern[str]]] = [
@@ -72,6 +73,9 @@ _KINDS: list[tuple[EventKind, re.Pattern[str]]] = [
     (EventKind.HEARING, re.compile(
         r"\bhearing\b|public meeting|(?:city council|commissioners?(?: court)?|board of regents|planning commission)\b.{0,80}\b(?:meet\w*|consider|agenda)|"
         r"\btrial\b.{0,40}\b(?:begin|start|set|scheduled)|audience publique|conseil municipal")),
+    # Conséquence si la condition n'est pas remplie (prêt à rembourser, client qui part) : une échéance, pas une signature
+    (EventKind.DEADLINE, re.compile(
+        r"(?:has|have) not (?:received|been)|shall (?:prepay|repay)|event of default|may terminate|right to terminate|peut resilier")),
     (EventKind.CONTRACT, re.compile(
         r"(?:execut|sign|finali[sz]|enter(?:ing)? into|award|select|accept|negotiat|conclu|attribu|octro)\w*\b.{0,120}\b"
         r"(?:agreement|contract|award|grant|lease|order|tender|bidder|supplier|contrat|entente|subvention|accord)|"

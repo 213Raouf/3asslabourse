@@ -43,6 +43,11 @@ def test_frmi_grant_deadline():
         ("The City Council will consider the water contract at its meeting on January 12.", date(2027, 1, 12), EventKind.HEARING),
         ("Le contrat doit être signé au plus tard le 15 janvier 2027.", date(2027, 1, 15), EventKind.CONTRACT),
         ("The customer may terminate the sublease if terms are not agreed by March 31, 2027.", date(2027, 3, 31), EventKind.DEADLINE),
+        # Phrases réelles : 8-K de FRMI (prêt) et fil PR Newswire du 31/12/2026
+        ("In the event the Agent has not received an executed copy of an Approved Customer Agreement by January 31, 2027, Borrower "
+         "shall prepay each Note in full.", date(2027, 1, 31), EventKind.DEADLINE),
+        ("The FDA's Pharmacy Compounding Advisory Committee is scheduled to meet on February 17 and 18, 2027, to consider additional "
+         "peptide substances.", date(2027, 2, 17), EventKind.REGULATORY),
         ("Acme will report fourth quarter financial results on February 3, 2027.", date(2027, 2, 3), EventKind.EARNINGS),
         ("Acme will present at the J.P. Morgan Healthcare Conference on January 11, 2027.", date(2027, 1, 11), EventKind.CONFERENCE),
     ],
@@ -59,6 +64,8 @@ def test_kinds(text, day, kind):
         "The contract award covers 5.00% convertible notes due January 15, 2027.",
         "A replay of the conference call will be available until January 20, 2027.",
         "The agreement was signed and runs for many years, to June 30, 2031.",  # hors horizon
+        "So long as Executive executes this Release on or after the Separation Date, received no later than January 12, 2027.",
+        "ServiceNow Investors: February 11, 2027, Filing Deadline in Securities Fraud Class Action",
         "We may sign an agreement next year.",  # aucune date
         "The office reopens on January 4, 2027.",  # date sans événement
     ],

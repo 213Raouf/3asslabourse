@@ -287,7 +287,7 @@ src/catalyst/
   outcomes/             suivi des résultats, rapport
   backtest/             rejeu des seuils
   pipeline.py, cli.py   orchestrateur et ligne de commande
-tests/                  218 tests hors-ligne (+ fixtures/golden)
+tests/                  222 tests hors-ligne (+ fixtures/golden)
 examples/               communiqué et données de marché fictifs pour la démo
 ```
 
