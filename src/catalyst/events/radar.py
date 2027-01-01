@@ -12,7 +12,6 @@ import re
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING
-from urllib.parse import urljoin
 
 import httpx
 
@@ -21,18 +20,19 @@ from catalyst.config import AppConfig
 from catalyst.events.extract import EventKind, extract_events
 from catalyst.events.history import ContractHistory, fetch_contracts, measure, short_name, summarize
 from catalyst.events.major import is_major, is_tradable, major_from_history, needs_judgement
+from catalyst.extract.validate import name_in_text
 from catalyst.extract.deterministic import choose_listing, parse
 from catalyst.ingest.edgar import EdgarClient, SearchHit
-from catalyst.ingest.html import html_to_text
 from catalyst.market.base import MarketDataProvider
 from catalyst.market.fx import FxRates
 from catalyst.models import MarketData, NewsItem
 from catalyst.notify.discord import Notifier
-from catalyst.notify.events import build_agenda_message, build_event_message
+from catalyst.notify.events import KIND_LABELS, build_agenda_message, build_event_message
 from catalyst.quant.trend import Trend, compute_trend
 from catalyst.store.db import Database
 from catalyst.textutil import fold
 from catalyst.timeutil import ET, UTC, et_date, iso
+from catalyst.verify import Verification, apply_fact_check, load
 
 if TYPE_CHECKING:
     from catalyst.analyst.agents import AnalystWorkflow
@@ -44,14 +44,12 @@ _HINT_RE = re.compile(
     r"special meeting|pdufa|target action date|advisory committee|public hearing|no later than|will vote|to vote on|"
     r"contingent (?:up)?on|assemblee extraordinaire|audience publique|au plus tard"
 )
-_DOC_LINK_RE = re.compile(r'href="([^"]*/Archives/edgar/data/[^"]+\.html?)"', re.IGNORECASE)
 SEC_CHARS = 80_000
 
 
 REGULATORY_PHRASES = ("target action date", "PDUFA", "advisory committee meeting")
 _MOVED_RE = re.compile(r"\bnow\b|\bnew\b|extend|revised|postpone|delay")
 _EX_PREFIX_RE = re.compile(r"^EX-\S+\s+\d+\s+\S+\.html?\s+(?:EX-\S+\s+)*(?:Document\s+)?", re.IGNORECASE)
-_BLOCK_END_RE = re.compile(r"</(?:div|tr|h\d)>|<br\s*/?>", re.IGNORECASE)  # la SEC met tout en <div> : sans saut, les titres se collent
 _JUNK_TITLE_RE = re.compile(
     r"(?i)exhibit|\bex-?\d|iso4217|securities and exchange|form 8-k|commission file|for immediate release|@|https?:|\.htm|\d{6}|forward-looking"
 )
@@ -155,7 +153,7 @@ class EventRadar:
                 if not filing.url or self.db.event_doc_read(filing.url):
                     continue
                 try:
-                    for doc in await self._filing_documents(filing.url):
+                    for doc in await self.edgar.documents(filing.url):
                         added += self._store(symbol, await self._sec_item(doc, filing.filed_at or self.clock(), filing.label(), filing.url))
                 except httpx.HTTPError as exc:
                     log.warning("dépôt SEC illisible %s : %r", filing.url, exc)
@@ -195,19 +193,8 @@ class EventRadar:
             return None
 
     async def _sec_item(self, doc: str, filed: datetime, label: str, link: str, titled: bool = True) -> NewsItem:
-        text = html_to_text(_BLOCK_END_RE.sub(r"\g<0><p></p>", await self._sec_get(doc)))[:SEC_CHARS]
+        text = (await self.edgar.text(doc))[:SEC_CHARS]
         return NewsItem(source="SEC EDGAR", url=link, title=(titled and headline(text)) or f"Dépôt SEC {label}", body=text, t_published=filed, t_seen=self.clock())
-
-    async def _sec_get(self, url: str) -> str:
-        await asyncio.sleep(0.4)  # la SEC limite à 10 requêtes par seconde
-        resp = await self.http.get(url, headers=self.edgar.headers, follow_redirects=True)
-        resp.raise_for_status()
-        return resp.text
-
-    async def _filing_documents(self, index_url: str) -> list[str]:
-        page = (await self._sec_get(index_url)).replace("/ix?doc=", "")
-        links = dict.fromkeys(urljoin(index_url, h) for h in _DOC_LINK_RE.findall(page))
-        return [u for u in links if "-index" not in u][:3]
 
     # ------------------------------------------------------------- envoi
     async def tick(self, force: bool = False) -> int:
@@ -294,8 +281,15 @@ class EventRadar:
                 self.db.set_event_level(row["id"], "MAJOR" if verdict else "MINOR", ai.model_dump_json() if ai else None)
                 if not verdict:
                     continue
+            check = None
+            if self.cfg.settings.quality.enabled:
+                check = load(self.db, f"event:{row['id']}") or await self._verify(dict(row), md)
+                if check.state == "REJETEE":
+                    log.info("événement écarté %s %s : %s", symbol, row["day"], " ; ".join(check.problems()))
+                    self.db.set_event_level(row["id"], "MINOR")
+                    continue
             history = await self.history(symbol, md) if row["kind"] in ("CONTRACT", "DEADLINE") else None
-            messages = build_event_message(dict(row), days_left, trend, md, reminder=bool(done), history=history, ai=ai)
+            messages = build_event_message(dict(row), days_left, trend, md, reminder=bool(done), history=history, ai=ai, check=check)
             ok, err = await self.notifier.send(messages)
             self.db.insert_alert(
                 score_id=None, news_id=None, kind="event", tier="REMINDER" if done else "NEW", channel=channel, t_alert=now, latency_seconds=None,
@@ -306,6 +300,33 @@ class EventRadar:
                 sent += 1
                 new_today += not done
         return sent
+
+    # ------------------------------------------------------------- validation
+    async def _verify(self, row: dict, md: MarketData) -> Verification:
+        """La date, la société et le montant sont-ils bien dans le document d'origine ? Une date saisie à la main est celle de l'utilisateur."""
+        check = Verification()
+        if row["source"] == "config/events.yaml":
+            check.add("source", "OK", "date saisie à la main")
+            check.ai_read = True
+            return check
+        text = f"{row['title']}\n{row['context'] or row['quote'] or ''}"
+        named = bool(md.long_name) and name_in_text(md.long_name or "", text)
+        check.add("société", "OK" if named else "WARN", "société citée dans le document" if named else "nom de la société non retrouvé dans l'extrait")
+        check.add("source", "OK", "document officiel")
+        if self.cfg.settings.quality.ai_fact_check and self.analyst is not None:
+            when = f"{'au plus tard le ' if row['by'] else 'le '}{row['day']}"
+            claims = {"date": f"l'événement est prévu {when}", "événement": KIND_LABELS.get(row["kind"], row["kind"])}
+            if row["amount_usd"]:
+                claims["montant"] = f"environ {row['amount_usd']:,.0f} USD (converti), pour cet événement précis"
+            try:
+                answer = await self.analyst.check_facts(claims, text)
+            except Exception:  # noqa: BLE001 — sans l'IA, l'événement reste « à confirmer »
+                log.exception("relecture de l'événement %s en échec", row["symbol"])
+                answer = None
+            apply_fact_check(check, claims, answer, text)
+        if check.ai_read or self.analyst is None:  # IA en panne : on réessaiera au prochain rappel
+            self.db.save_verification(f"event:{row['id']}", check.model_dump_json(), self.clock())
+        return check
 
     # ------------------------------------------------------------- contrats sans montant
     async def _judge(self, row: dict, md: MarketData, trend: Trend) -> tuple[bool | None, EventVerdict | None]:

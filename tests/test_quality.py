@@ -1,4 +1,4 @@
-"""Tri de qualité : peu d'alertes en direct, et une seule liste classée le soir."""
+"""Seules les informations validées alertent ; le reste va, étiqueté, dans une seule liste classée le soir."""
 
 from __future__ import annotations
 
@@ -11,15 +11,18 @@ import pytest
 from catalyst.analyst.agents import Analysis, AnalystWorkflow, WorkflowResult
 from catalyst.analyst.day_picker import DayPicks
 from catalyst.config import AppConfig, load_config
+from catalyst.extract.deterministic import parse
+from catalyst.extract.validate import build_catalyst
 from catalyst.market.fx import FxRates
 from catalyst.market.scanner import Mover
 from catalyst.market.static import StaticProvider
 from catalyst.models import Flag, HaltInfo, MarketFeatures, PricedIn, ScoreResult, Tier
 from catalyst.outcomes.shortlist import Candidate
 from catalyst.pipeline import Pipeline
-from catalyst.quant.quality import hold_reason, mover_priority, news_priority
+from catalyst.quant.quality import is_big_enough, mover_priority, news_priority
 from catalyst.store.db import Database
 from catalyst.timeutil import ET, UTC
+from catalyst.verify import FactCheck, apply_fact_check, news_claims, recycled_in_press, same_announcement, same_title, verify_news
 from tests.conftest import NOW, PUB, REPO, make_market_data, news
 
 TITLE = "Acier Boréal obtient un contrat de 602 M$"
@@ -47,13 +50,17 @@ class Recorder:
 class FakeAnalyst:
     name = "fake"
 
-    def __init__(self, avis: str = "A_SURVEILLER", fail: bool = False):
-        self.avis, self.fail, self.calls = avis, fail, 0
+    def __init__(self, avis: str = "A_SURVEILLER", fail: bool = False, wrong: bool = False, dates: bool = True):
+        self.avis, self.fail, self.wrong, self.dates = avis, fail, wrong, dates
 
-    async def analyze(self, *_):  # noqa: ANN002, ANN201
-        self.calls += 1
+    async def check_facts(self, claims, text):  # noqa: ANN001, ANN201
         if self.fail:
             raise RuntimeError("panne")
+        if not self.dates:
+            return answer(claims, date={"verdict": "contredit", "citation": "sign the agreement no later than June 20, 2026"})
+        return answer(claims, montant={"verdict": "contredit"}) if self.wrong else answer(claims)
+
+    async def analyze(self, *_):  # noqa: ANN002, ANN201
         return WorkflowResult(analysis=Analysis.model_validate(ANALYSIS | {"avis": self.avis}))
 
     async def pick_day(self, candidates, maximum):  # noqa: ANN001, ANN201
@@ -96,22 +103,11 @@ def pipeline(cfg, http, clock, *, analyst=None, **market):  # noqa: ANN001, ANN0
     return pipe, db, notifier
 
 
-def confirmed(now: datetime) -> dict:
-    """Le marché confirme : volume très élevé et cours en légère hausse."""
-    return dict(now=now, pub_time=PUB, post_price=10.1, today_minute_volume=4000.0)
-
-
 # --------------------------------------------------------------------------- règles
-def test_only_tradable_and_confirmed_news_interrupts(live):
+def test_floor(live):
     q = live.settings.quality
-    assert hold_reason(features(), score(), q) is None
-    assert "trop petite" in hold_reason(features(market_cap_usd=20e6), score(), q)  # MRKR, 2 décembre
-    assert "trop petite" in hold_reason(features(adv20_usd=22e3), score(tier=Tier.A), q)
-    assert "trop petite" in hold_reason(features(market_cap_usd=None), score(), q)
-    assert "pas encore confirmé" in hold_reason(features(), score(activity_confirmed=False), q)
-    assert "baisse" in hold_reason(features(), score(flags=[Flag.MARKET_DISAGREES]), q)
-    assert "incertaine" in hold_reason(features(), score(profile="PARI"), q)
-    assert hold_reason(features(), score(tier=Tier.A, activity_confirmed=False), q) is None  # A : rachat signé, sans volume
+    assert is_big_enough(200e6, 3e6, q)
+    assert not is_big_enough(20e6, 3e6, q) and not is_big_enough(200e6, 22e3, q) and not is_big_enough(None, 3e6, q)
 
 
 def test_priority_order():
@@ -120,57 +116,123 @@ def test_priority_order():
     assert mover_priority(40, 2e7, None, True) > mover_priority(200, 2e7, None, True)  # +200 % : souvent trop tard
 
 
+# --------------------------------------------------------------------------- validation
+def checked(title=TITLE, body=BODY, db=None, **kw):  # noqa: ANN001, ANN003, ANN201
+    flags = kw.pop("flags", [])
+    item = news(title, body, **kw)
+    cat = build_catalyst(item, parse(item), None, priority=["TSX"], rules_confidence=1.0)
+    cat.flags = [f for f in cat.flags if f != Flag.CURRENCY_ASSUMED] + flags
+    return item, cat, verify_news(item, cat, db or Database(":memory:"), max_age_hours=24, recycled_days=90)
+
+
+QUOTE = "annonce la signature d'un contrat ferme de 602 millions de dollars canadiens avec Hydro-Québec"
+
+
+def answer(claims, **override):  # noqa: ANN001, ANN003, ANN201
+    facts = [{"nom": n, "verdict": "confirme", "citation": QUOTE} | override.get(n, {}) for n in claims]
+    return FactCheck(faits=facts, deja_annoncee=False, citation_deja_annoncee="")
+
+
+@pytest.mark.parametrize("bad, why", [
+    (dict(source_tier="MEDIA"), "officielle"),
+    (dict(published=None), "inconnue"),
+    (dict(published=NOW - timedelta(days=3)), "ancienne"),
+    (dict(flags=[Flag.TICKER_UNCERTAIN]), "société"),
+    (dict(flags=[Flag.AMOUNT_UNGROUNDED]), "introuvable"),
+])  # fmt: skip
+def test_bad_information_is_rejected(bad, why):
+    *_, check = checked(**bad)
+    assert check.state == "REJETEE" and why in " ".join(check.problems())
+
+
+def test_same_contract_announced_before_is_rejected_even_with_a_new_title():
+    db = Database(":memory:")
+    old, old_cat, _ = checked("Hydro-Québec choisit Acier Boréal pour 602 M$", published=PUB - timedelta(days=20))
+    old_cat.value_usd = 433e6
+    db.insert_catalyst(db.insert_news(old, "h", "SCORED"), old_cat, None, NOW)
+    item, cat, _ = checked()
+    cat.value_usd = 433e6
+    check = verify_news(item, cat, db, max_age_hours=24, recycled_days=90)
+    assert check.state == "REJETEE" and "déjà annoncée" in check.line() + " ".join(check.problems())
+    assert recycled_in_press(TITLE, PUB, [(PUB - timedelta(days=9), TITLE)]) and not recycled_in_press(TITLE, PUB, [(PUB, TITLE)])
+
+
+def test_a_new_order_with_another_amount_is_not_recycled():
+    assert same_title("Foo Corp receives $5 million order", "Foo Corp Receives $5 Million Order!")
+    assert not same_title("Foo Corp receives $5 million order", "Foo Corp receives $6 million order")
+
+
+async def test_contradicted_event_is_dropped_and_unread_one_is_labelled(live, http):
+    for analyst, sent in ((FakeAnalyst(fail=True), 1), (FakeAnalyst(dates=False), 0)):
+        pipe, db, notifier = pipeline(live, http, [NOW], analyst=analyst)
+        quote = "Acier Boreal will sign the agreement no later than June 20, 2026"
+        db.insert_event(symbol="ABX.TO", day="2026-06-20", kind="DEADLINE", by=True, title="Acier Boreal announces agreement", quote=quote, url=None,
+                        source="cnw_en", level="MAJOR", amount_usd=None, t_seen=NOW, published=PUB, context=quote)  # fmt: skip
+        assert await pipe.events._send_due(NOW) == sent
+        assert not sent or "À confirmer" in notifier.sent[0][0]["embeds"][0]["description"]
+
+
+def test_ai_must_quote_the_text_and_the_quote_must_hold_the_amount():
+    item, cat, check = checked()
+    claims = news_claims(cat)
+    assert check.state == "A_CONFIRMER" and {"société", "événement", "montant"} <= claims.keys()
+
+    def after(**override):  # noqa: ANN003, ANN202
+        v = check.model_copy(deep=True)
+        apply_fact_check(v, claims, answer(claims, **override), item.text, cat.monetary_value)
+        return v
+
+    assert after().state == "CONFIRMEE" and "pas encore de deuxième source" in after().line()
+    invented = after(montant={"citation": "un contrat ferme de 602 millions signé hier à Paris"})
+    assert invented.state == "A_CONFIRMER" and "montant" in invented.line()
+    assert after(montant={"citation": "Acier Boréal inc. (TSX : ABX) annonce la signature"}).state == "A_CONFIRMER"  # sans le montant
+    assert after(montant={"verdict": "contredit"}).state == "REJETEE"
+    silent = check.model_copy(deep=True)
+    apply_fact_check(silent, claims, None, item.text)
+    assert silent.state == "A_CONFIRMER"
+
+
+def test_second_source_must_be_the_same_announcement():
+    assert same_announcement("Foo Corp wins contract with the US Army", None, "EXHIBIT 99.1 Foo Corp Wins Contract with the US Army NEW YORK")
+    assert same_announcement("Another title entirely", 352.6e6, "aggregate consideration of $352,600,000 over five years")
+    assert not same_announcement("Foo Corp wins contract with the US Army", 47e6, "Foo Corp appoints a new chief financial officer")
+
+
 # --------------------------------------------------------------------------- alertes en direct
-async def test_unconfirmed_news_waits_then_alerts_once_when_the_market_confirms(live, http):
-    clock = [NOW]
-    pipe, db, notifier = pipeline(live, http, clock, now=NOW)
-    result = await pipe.process(news(TITLE, BODY, source="cnw_fr", external_id="n1"))
-    assert result.score.tier == Tier.B and not result.alerted and notifier.sent == []
-    clock[0] = NOW + timedelta(minutes=25)
-    assert await pipe.run_rechecks() == 0  # 20 min + 15 min de retard des cours canadiens
-    clock[0] = NOW + timedelta(minutes=40)
-    pipe.provider = StaticProvider({"ABX.TO": make_market_data(**confirmed(clock[0]))})
-    assert await pipe.run_rechecks() == 1
-    assert len(notifier.sent) == 1 and "ABX.TO" in notifier.sent[0][0]["content"]
-
-
-async def test_news_the_market_ignores_never_alerts(live, http):
-    clock = [NOW]
-    pipe, _, notifier = pipeline(live, http, clock, now=NOW)
-    await pipe.process(news(TITLE, BODY, source="cnw_fr", external_id="n1"))
-    clock[0] = NOW + timedelta(minutes=40)
-    pipe.provider = StaticProvider({"ABX.TO": make_market_data(now=clock[0])})
-    assert await pipe.run_rechecks() == 1 and notifier.sent == []
-
-
-async def _b_alert(pipe, n: int) -> None:  # noqa: ANN001
-    """Une alerte B confirmée qui passe toutes les règles."""
-    item = news(f"{TITLE} ({n})", BODY, external_id=f"b{n}")
-    item.db_id = pipe.db.insert_news(item, f"h{n}", "NEW")
-    from catalyst.extract.deterministic import parse
-    from catalyst.extract.validate import build_catalyst
-
-    cat = build_catalyst(item, parse(item), None, priority=["TSX"], llm_name=None, llm_attempted=False, rules_confidence=1.0)
-    await pipe._alert(item, cat, features(), score(), None)
+async def _alert(pipe, *, title=TITLE, tier=Tier.B, source_tier="OFFICIAL_WIRE") -> None:  # noqa: ANN001
+    item, cat, _ = checked(title, source_tier=source_tier, external_id=title)
+    item.db_id = pipe.db.insert_news(item, title, "NEW")
+    await pipe._alert(item, cat, features(), score(tier=tier), None)
     await pipe.drain()
 
 
-@pytest.mark.parametrize("analyst, sent", [(FakeAnalyst(), 2), (FakeAnalyst("IGNORER"), 0), (FakeAnalyst(fail=True), 1), (None, 1)])
-async def test_ai_reads_first_and_can_drop_the_alert_but_an_outage_cannot(live, http, analyst, sent):
+@pytest.mark.parametrize("analyst, sent", [
+    (FakeAnalyst(), 2),  # alerte et analyse
+    (FakeAnalyst("IGNORER"), 0),
+    (FakeAnalyst(wrong=True), 0),
+    (FakeAnalyst(fail=True), 0),  # ni relue ni recoupée : pas en direct
+    (None, 0),
+])  # fmt: skip
+async def test_only_confirmed_news_alerts_live(live, http, analyst, sent):
     pipe, db, notifier = pipeline(live, http, [NOW], analyst=analyst)
-    await _b_alert(pipe, 1)
-    assert len(notifier.sent) == sent  # alerte + analyse, rien, alerte seule, alerte seule
-    held = db.query("SELECT error FROM alerts WHERE kind = 'held'")
-    assert bool(held) == (sent == 0) and (not held or "Contrat ferme" in held[0]["error"])
+    await _alert(pipe)
+    assert len(notifier.sent) == sent
+    assert db.query("SELECT COUNT(*) n FROM alerts WHERE kind = 'held'")[0]["n"] == (0 if sent else 1)
+    if sent:
+        assert "Annonce officielle de la société" in notifier.sent[0][0]["content"]
 
 
-async def test_daily_maximum(live, http):
-    live.settings.quality.max_pings_per_day = 2
-    pipe, db, notifier = pipeline(live, http, [NOW])
-    for n in range(4):
-        await _b_alert(pipe, n)
-    assert len(notifier.sent) == 2
-    assert db.query("SELECT COUNT(*) n FROM alerts WHERE kind = 'held'")[0]["n"] == 2
+async def test_sec_filing_confirms_without_the_ai(live, http, monkeypatch):
+    pipe, _, notifier = pipeline(live, http, [NOW])
+
+    async def found(item, cat, check):  # noqa: ANN001, ANN202
+        check.second_source, check.second_source_url = "dépôt 8-K à la SEC", "https://sec.gov/x"
+
+    monkeypatch.setattr(pipe, "_find_filing", found)
+    await _alert(pipe, tier=Tier.A)
+    assert len(notifier.sent) == 1 and "Recoupée" in notifier.sent[0][0]["content"]
+    await _alert(pipe, title="Autre nouvelle sans source officielle", source_tier="MEDIA", tier=Tier.A)
+    assert len(notifier.sent) == 1
 
 
 async def test_restarts_and_pauses_do_not_flood_the_channel(live, http):
@@ -180,7 +242,7 @@ async def test_restarts_and_pauses_do_not_flood_the_channel(live, http):
         await pipe.announce_start()
     await pipe.check_gap(NOW)
     assert await pipe.check_gap(NOW + timedelta(hours=2)) == 120
-    assert len(notifier.sent) == 1  # six redémarrages et une pause le 2 décembre : huit messages
+    assert len(notifier.sent) == 1
     assert db.query("SELECT COUNT(*) n FROM alerts WHERE kind = 'gap'")[0]["n"] == 1  # noté pour le message du soir
 
 
@@ -203,6 +265,7 @@ async def test_evening_list_is_ranked_short_and_sent_once(live, http):
     embed = notifier.sent[0][0]["embeds"][0]
     names = [f["name"] for f in embed["fields"]]
     assert len(notifier.sent) == 1 and names[0].startswith("1. UP6") and names[-1] == "État du bot" and len(names) == 6
+    assert embed["fields"][0]["value"].count("À confirmer") == 1  # dépôt SEC non lu : dit clairement
     assert "TINY" not in str(embed) and "RUMOR" not in str(embed)
 
 

@@ -12,6 +12,7 @@ from catalyst.notify.format import EVENT_LABELS, fmt_money, fmt_pct
 from catalyst.quant.quality import is_big_enough, mover_priority, news_priority
 from catalyst.store.db import Database
 from catalyst.timeutil import iso
+from catalyst.verify import Verification, load
 
 TEXT_CHARS = 1500  # extrait du communiqué lu par l'IA
 _CHECKS = {
@@ -38,6 +39,7 @@ class Candidate:
     url: str | None = None
     news_id: int | None = None
     text: str = ""
+    verified: str = ""  # ligne « Recoupée » / « À confirmer »
     alerted: bool = False  # déjà reçu en direct
     change_pct: float | None = None
     facts: dict = field(default_factory=dict)
@@ -69,6 +71,9 @@ def _from_news(db: Database, since: datetime, cfg: QualityConfig) -> list[Candid
         feat, score = MarketFeatures.model_validate_json(r["snap"]), ScoreResult.model_validate_json(r["score"])
         if not is_big_enough(feat.market_cap_usd, feat.adv20_usd, cfg):
             continue
+        check = load(db, f"news:{r['news_id']}") or Verification()
+        if check.state == "REJETEE":  # contredite, recyclée ou mauvaise société : jamais montrée
+            continue
         why = [_event_label(r["event_type"])]
         if score.activity_confirmed:
             why.append("réaction confirmée par le marché")
@@ -78,9 +83,9 @@ def _from_news(db: Database, since: datetime, cfg: QualityConfig) -> list[Candid
         out.append(Candidate(
             symbol=r["symbol"], name=feat.long_name or r["symbol"], priority=news_priority(feat, score), headline=r["title"], why=why,
             check=_CHECKS.get(r["event_type"], _DEFAULT_CHECK), url=r["url"], news_id=r["news_id"],
-            text=(r["body"] or r["summary"] or "")[:TEXT_CHARS], alerted=bool(r["alerted"]),
+            text=(r["body"] or r["summary"] or "")[:TEXT_CHARS], alerted=bool(r["alerted"]), verified=check.line(),
             facts={
-                "type": r["event_type"], "capitalisation_usd": feat.market_cap_usd, "echange_par_jour_usd": feat.adv20_usd,
+                "verification": check.state, "type": r["event_type"], "capitalisation_usd": feat.market_cap_usd, "echange_par_jour_usd": feat.adv20_usd,
                 "variation_depuis_la_nouvelle": feat.move_pct, "volume_relatif": feat.rvol, "reaction_confirmee": score.activity_confirmed,
                 "taille_de_la_nouvelle_0_a_1": score.materiality, "drapeaux": score.flags,
             },
@@ -102,21 +107,28 @@ def _from_movers(db: Database, since: datetime, fx: FxRates, cfg: QualityConfig,
         volume, cap = (r["dollar_volume"] or 0) * rate, (r["market_cap"] or 0) * rate
         if not is_big_enough(cap, volume, cfg):
             continue
+        filing = r["news_id"] is None
+        check = None if filing else load(db, f"news:{r['news_id']}")
+        if check is not None and check.state == "REJETEE":
+            continue
+        if filing:
+            verified = "🟡 **À confirmer** : dépôt officiel à la SEC, mais le bot n'a pas lu son contenu"
+        else:
+            verified = check.line() if check else "🟡 **À confirmer** : nouvelle pas relue, et le lien avec la hausse est supposé"
         scored = news.get(r["symbol"])
         change = float(r["change_pct"] or 0)
         why = [f"{fmt_pct(change / 100)} dans la séance", f"volume ×{(r['rvol'] or 0):.1f} la normale".replace(".", ",")]
         why.append(f"société de {fmt_money(cap, 'USD')}")
         if change > 80:
             why.append("⚠ l'essentiel du mouvement est peut-être déjà fait")
-        filing = r["news_id"] is None
         out.append(Candidate(
             symbol=r["symbol"], name=r["name"] or r["symbol"], headline=r["title"] or f"Dépôt SEC {r['explanation']}", why=why,
             priority=mover_priority(change, volume, scored.priority if scored else None, known_cause=not filing),
             check="lire le dépôt SEC : le bot ne connaît que son type" if filing else _CHECKS.get(r["event_type"] or "", _DEFAULT_CHECK),
             url=r["url"] or _sec_url(r["symbol"]), news_id=r["news_id"], text=(r["body"] or r["summary"] or "")[:TEXT_CHARS],
-            alerted=bool(r["alerted"]) or bool(scored and scored.alerted), change_pct=change,
+            alerted=bool(r["alerted"]) or bool(scored and scored.alerted), change_pct=change, verified=verified,
             facts={
-                "type": r["event_type"] or ("dépôt SEC, contenu non lu" if filing else None), "capitalisation_usd": cap,
+                "verification": check.state if check else "A_CONFIRMER", "type": r["event_type"] or ("dépôt SEC, contenu non lu" if filing else None), "capitalisation_usd": cap,
                 "echange_aujourdhui_usd": volume, "hausse_du_jour_pct": change, "volume_relatif": r["rvol"],
             },
         ))  # fmt: skip

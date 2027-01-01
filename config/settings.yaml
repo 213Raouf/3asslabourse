@@ -34,17 +34,19 @@ notifier:
   # Reprise après une pause d'au moins N minutes (veille du PC, réseau) : message Discord avec la durée du trou
   gap_notice_minutes: 10
 
-# Qualité : peu d'alertes, mais bonnes. En direct, seulement un titre échangeable que le marché confirme (ou niveau A).
-# Le reste arrive en UN message le soir (« À analyser », à l'heure de digest_after_minutes_et), classé par intérêt.
-# Encore trop d'alertes : baisser max_pings_per_day ou monter les deux planchers. Pas assez : l'inverse.
+# Qualité : seules les informations VALIDÉES alertent en direct (source officielle, nouvelle récente et jamais annoncée, bonne
+# société, chiffres conformes au texte, puis relecture par l'IA ou dépôt SEC). Ce qui reste incertain est étiqueté « À confirmer »
+# et n'apparaît que dans le message du soir « À analyser ». Ce qui est contredit n'est jamais montré.
 quality:
   enabled: true                    # false = ancien comportement, tout est envoyé
   min_market_cap_usd: 50000000     # société d'au moins 50 M$
   min_dollar_volume_usd: 1000000   # au moins 1 M$ échangé par jour
-  max_pings_per_day: 5             # alertes en direct (le niveau A passe toujours ; événements à venir comptés à part)
-  confirm_after_minutes: 20        # nouvelle en séance : on attend 20 min pour voir si le marché confirme
-  ai_gate: true                    # l'IA relit chaque alerte B avant l'envoi et peut l'écarter
-  ai_gate_timeout_seconds: 420
+  max_news_age_hours: 24           # plus vieux : écarté
+  recycled_days: 90                # même annonce déjà vue depuis 90 jours : écartée
+  ai_fact_check: true              # l'IA retrouve chaque fait dans le texte, citation à l'appui (1 appel par nouvelle)
+  second_source: true              # cherche un dépôt SEC qui confirme (sociétés américaines)
+  ai_gate: true                    # l'IA peut ensuite écarter une alerte B sans intérêt
+  ai_timeout_seconds: 420
   live_movers: false               # true = fortes hausses envoyées en direct aussi
   list_size: 5                     # titres au maximum dans la liste du soir
   list_ai: true                    # l'IA choisit la liste du soir (1 appel par jour)
@@ -70,7 +72,7 @@ events:
   enabled: true
   alert_horizon_days: 45
   reminder_days: [7, 1]
-  max_alerts_per_day: 2             # nouveaux événements ; les rappels passent toujours
+  max_alerts_per_day: 5             # nouveaux événements ; les rappels passent toujours
   # Seuil « majeur » : tout le marché est lu, mais seuls ces événements alertent
   min_market_cap_usd: 300000000     # société d'au moins 300 M$
   min_dollar_volume_usd: 5000000    # au moins 5 M$ échangés par jour

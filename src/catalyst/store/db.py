@@ -160,6 +160,8 @@ CREATE TABLE IF NOT EXISTS events (
     t_seen  TEXT NOT NULL,
     UNIQUE(symbol, day, kind)
 );
+-- Validation de chaque information montrée (voir verify.py) ; item = news:ID ou event:ID
+CREATE TABLE IF NOT EXISTS verifications (item TEXT PRIMARY KEY, data TEXT NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS event_docs (url TEXT PRIMARY KEY);  -- dépôts SEC déjà lus
 CREATE TABLE IF NOT EXISTS event_notices (
     event_id  INTEGER NOT NULL REFERENCES events(id),
@@ -404,6 +406,10 @@ class Database:
     def update_outcome(self, outcome_id: int, **fields: Any) -> None:
         cols = ", ".join(f"{k} = ?" for k in fields)
         self.conn.execute(f"UPDATE outcomes SET {cols} WHERE id = ?", (*fields.values(), outcome_id))
+        self.conn.commit()
+
+    def save_verification(self, item: str, data: str, at: datetime) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO verifications (item, data, at) VALUES (?,?,?)", (item, data, iso(at)))
         self.conn.commit()
 
     # ------------------------------------------------------- événements à venir

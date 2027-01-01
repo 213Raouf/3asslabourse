@@ -81,15 +81,18 @@ class NotifierConfig(BaseModel):
 
 
 class QualityConfig(BaseModel):
-    """Peu d'alertes, mais bonnes : voir quant/quality.py. `enabled: false` = ancien comportement (tout est envoyé)."""
+    """Seules les informations validées alertent : voir verify.py et quant/quality.py. `enabled: false` = ancien comportement (tout est envoyé)."""
 
     enabled: bool = True
     min_market_cap_usd: float = 50e6
     min_dollar_volume_usd: float = 1e6  # échangés par jour
-    max_pings_per_day: int = 5  # alertes en direct ; le niveau A passe toujours
-    confirm_after_minutes: float = 20.0  # nouvelle sortie en séance : délai avant de regarder si le marché confirme
-    ai_gate: bool = True  # une alerte B attend l'avis de l'IA, qui peut l'écarter
-    ai_gate_timeout_seconds: float = 420.0  # au-delà, l'alerte part sans avis
+    # Validation (voir verify.py) : source officielle, nouvelle récente et jamais annoncée, bonne société, chiffres du texte
+    max_news_age_hours: float = 24.0
+    recycled_days: int = 90  # même annonce déjà vue depuis N jours : écartée
+    ai_fact_check: bool = True  # l'IA retrouve chaque fait dans le texte ; le code contrôle ses citations
+    second_source: bool = True  # cherche un dépôt SEC qui confirme (sociétés américaines)
+    ai_gate: bool = True  # l'IA peut ensuite écarter une alerte B sans intérêt
+    ai_timeout_seconds: float = 420.0
     live_movers: bool = False  # fortes hausses : dans la liste du soir, pas en direct
     list_size: int = 5
     list_ai: bool = True  # l'IA choisit la liste du soir (un appel par jour)

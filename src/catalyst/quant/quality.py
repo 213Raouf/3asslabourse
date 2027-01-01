@@ -1,36 +1,17 @@
-"""Tri de qualité : qu'est-ce qui mérite une alerte tout de suite, et dans quel ordre présenter le reste le soir ?
+"""Tri de qualité : quels titres valent la peine, et dans quel ordre les présenter le soir ?
 
-Fonctions PURES. Le niveau A/B/C ne change pas (il reste rejouable) : on décide seulement quand et comment le montrer.
-- alerte immédiate : titre réellement échangeable ET (niveau A, ou niveau B que le marché confirme) ;
-- tout le reste attend la liste « À analyser » du soir, classée par priorité, au plus quelques titres.
+Fonctions PURES. Le niveau A/B/C ne change pas (il reste rejouable). La validation des faits est dans verify.py.
 """
 
 from __future__ import annotations
 
 from catalyst.config import QualityConfig
-from catalyst.models import Flag, MarketFeatures, PricedIn, ScoreResult, Tier
-
-_SOLID_PROFILES = {"SUR", "PROBABLE"}
+from catalyst.models import Flag, MarketFeatures, PricedIn, ScoreResult
 
 
 def is_big_enough(market_cap_usd: float | None, dollar_volume_usd: float | None, cfg: QualityConfig) -> bool:
     """Valeur inconnue = non : sans ces deux chiffres, impossible de dire si on peut entrer et sortir du titre."""
     return (market_cap_usd or 0) >= cfg.min_market_cap_usd and (dollar_volume_usd or 0) >= cfg.min_dollar_volume_usd
-
-
-def hold_reason(feat: MarketFeatures, score: ScoreResult, cfg: QualityConfig) -> str | None:
-    """None = alerter maintenant ; sinon, pourquoi on attend."""
-    if not is_big_enough(feat.market_cap_usd, feat.adv20_usd, cfg):
-        return "société trop petite ou titre trop peu échangé"
-    if score.tier == Tier.A:
-        return None
-    if Flag.MARKET_DISAGREES in score.flags:
-        return "le titre baisse malgré la nouvelle"
-    if not score.activity_confirmed:
-        return "le marché n'a pas encore confirmé"
-    if score.profile not in _SOLID_PROFILES:
-        return "issue trop incertaine"
-    return None
 
 
 def news_priority(feat: MarketFeatures, score: ScoreResult) -> float:

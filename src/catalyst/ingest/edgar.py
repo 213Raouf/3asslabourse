@@ -17,10 +17,12 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from urllib.parse import urljoin
 
 import feedparser
 import httpx
 
+from catalyst.ingest.html import html_to_text
 from catalyst.timeutil import utcnow
 
 log = logging.getLogger(__name__)
@@ -31,6 +33,9 @@ COMPANY_FEED = "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={
 # Recherche plein texte de la SEC : tous les 8-K de toutes les sociétés, sans liste de titres
 SEARCH_URL = "https://efts.sec.gov/LATEST/search-index"
 _TICKER_IN_NAME_RE = re.compile(r"\(([A-Z][A-Z0-9.\-]{0,6})(?:,[^)]*)?\)\s+\(CIK")
+
+_DOC_LINK_RE = re.compile(r'href="([^"]*/Archives/edgar/data/[^"]+\.html?)"', re.IGNORECASE)
+_BLOCK_END_RE = re.compile(r"</(?:div|tr|h\d)>|<br\s*/?>", re.IGNORECASE)  # la SEC met tout en <div> : sans saut, les titres se collent
 
 MATERIAL_ITEMS = frozenset({"1.01", "1.02", "2.01", "2.02", "3.01", "7.01", "8.01"})
 ITEM_LABELS_FR = {
@@ -139,6 +144,21 @@ class EdgarClient:
                 log.info("recherche SEC « %s » : essai %d en échec (%r)", phrase, attempt + 1, exc)
                 await asyncio.sleep(1.0)
         return None
+
+    async def _page(self, url: str) -> str:
+        await asyncio.sleep(0.4)  # la SEC limite à 10 requêtes par seconde
+        resp = await self.client.get(url, headers=self.headers, follow_redirects=True)
+        resp.raise_for_status()
+        return resp.text
+
+    async def documents(self, index_url: str) -> list[str]:
+        """Document principal et communiqués joints d'un dépôt."""
+        page = (await self._page(index_url)).replace("/ix?doc=", "")
+        links = dict.fromkeys(urljoin(index_url, h) for h in _DOC_LINK_RE.findall(page))
+        return [u for u in links if "-index" not in u][:3]
+
+    async def text(self, url: str) -> str:
+        return html_to_text(_BLOCK_END_RE.sub(r"\g<0><p></p>", await self._page(url)))
 
     async def recent_filings(self, ticker: str, since: datetime, form: str = "8-K", count: int = 10) -> list[Filing]:
         cik = await self.cik_for(ticker)

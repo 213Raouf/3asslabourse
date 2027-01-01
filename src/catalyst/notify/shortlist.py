@@ -22,9 +22,11 @@ def _hour(dt: datetime) -> str:
     return fmt_time_et(dt).split(" à ")[-1].removesuffix(" HE")
 
 
-def _bot_lines(s: DaySummary, pings: int, feeds_in_error: list[str], overflows: list[tuple[str, datetime]]) -> list[str]:
+def _bot_lines(s: DaySummary, pings: int, held: int, feeds_in_error: list[str], overflows: list[tuple[str, datetime]]) -> list[str]:
     scored = sum(s.tiers.values())
     lines = [f"{s.news_total} nouvelles lues, {scored} notées, {pings} alerte(s) en direct."]
+    if held:
+        lines.append(f"{held} retenue(s) : non confirmée(s), contredite(s) ou sans intérêt.")
     if s.calendar_note:
         lines.append(f"{s.calendar_note}.")
     if s.gaps:
@@ -37,13 +39,13 @@ def _bot_lines(s: DaySummary, pings: int, feeds_in_error: list[str], overflows: 
 
 
 def build_shortlist_message(
-    picks: list[Candidate], summary: DaySummary, *, ai: bool, pings: int, feeds_in_error: list[str] | None = None,
+    picks: list[Candidate], summary: DaySummary, *, ai: bool, pings: int, held: int = 0, feeds_in_error: list[str] | None = None,
     overflows: list[tuple[str, datetime]] | None = None,
 ) -> list[dict]:  # fmt: skip
     day = f"{summary.day.day} {_MONTHS_FR[summary.day.month - 1]}"
     fields = [
         _field(f"{i}. {c.symbol} · {c.name}" + (" · déjà reçu en direct" if c.alerted else ""), [
-            f"**{_trim(c.headline, 180)}**", f"Pourquoi : {_trim(' · '.join(c.why), 350)}", f"À vérifier : {_trim(c.check, 250)}", _links(c),
+            f"**{_trim(c.headline, 180)}**", f"Pourquoi : {_trim(' · '.join(c.why), 350)}", c.verified and _trim(c.verified, 300), f"À vérifier : {_trim(c.check, 250)}", _links(c),
         ])
         for i, c in enumerate(picks, 1)
     ]  # fmt: skip
@@ -51,7 +53,7 @@ def build_shortlist_message(
         intro = "Du plus intéressant au moins intéressant. " + ("Choisis par l'IA parmi les nouvelles du jour." if ai else "Classés par le bot, sans avis de l'IA.")
     else:
         intro = "Rien d'assez solide aujourd'hui. Tu peux passer ton tour."
-    fields.append(_field("État du bot", _bot_lines(summary, pings, feeds_in_error or [], overflows or [])))
+    fields.append(_field("État du bot", _bot_lines(summary, pings, held, feeds_in_error or [], overflows or [])))
     embed = {
         "title": f"📌 À analyser · {day}",
         "description": intro,

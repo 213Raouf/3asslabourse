@@ -59,11 +59,14 @@ from catalyst.outcomes.digest import summarize_day
 from catalyst.outcomes.shortlist import build_shortlist
 from catalyst.outcomes.tracker import OutcomeTracker, outcome_targets
 from catalyst.quant.features import build_features
-from catalyst.quant.quality import hold_reason, is_big_enough
+from catalyst.quant.quality import is_big_enough
 from catalyst.quant.score import score_event
 from catalyst.store.db import Database
-from catalyst.textutil import title_hash
+from catalyst.textutil import normalize_ws, title_hash
 from catalyst.timeutil import ET, UTC, iso, market_of, parse_iso, session_state, utcnow
+from catalyst.verify import (
+    Verification, apply_fact_check, news_claims, parse_headlines, recycled_in_press, same_announcement, verify_news,
+)  # fmt: skip
 
 if TYPE_CHECKING:
     from catalyst.analyst.agents import AnalystWorkflow, WorkflowResult
@@ -72,7 +75,6 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 RESUME_SETTLE_MINUTES = 5  # après la levée d'un halt, attendre les premières transactions avant le suivi
-HELD_MAX_AGE_HOURS = 96  # nouvelle mise en attente un vendredi soir : mesurée à la prochaine ouverture, même après un long week-end
 LIST_CANDIDATES = 12  # titres soumis à l'IA pour la liste du soir
 _TIER_RANK = {Tier.A: 0, Tier.B: 1, Tier.C: 2}
 
@@ -104,7 +106,6 @@ class RecheckItem:
     # Suivi « silencieux » : la nouvelle n'a pas été alertée (ex. rachat annoncé avant l'ouverture : l'écart restant vers
     # le prix offert n'est mesurable qu'une fois le titre échangé). Message seulement si le suivi atteint le niveau minimal.
     silent: bool = False
-    in_session: bool = False  # nouvelle sortie en séance : on regarde après `quality.confirm_after_minutes`
 
 
 class Pipeline:
@@ -325,8 +326,11 @@ class Pipeline:
                 log.exception("choix de l'IA en échec")
         return build_shortlist_message(
             candidates[: self.quality.list_size] if picks is None else picks, summary, ai=picks is not None,
-            pings=self._pings_today(now), feeds_in_error=errors, overflows=overflows,
+            pings=self._pings_today(now), held=self._held_since(since), feeds_in_error=errors, overflows=overflows,
         )  # fmt: skip
+
+    def _held_since(self, since: datetime) -> int:
+        return self.db.query("SELECT COUNT(DISTINCT news_id) n FROM alerts WHERE kind = 'held' AND t_alert >= ?", (iso(since),))[0]["n"]
 
     def _day_start(self, now: datetime) -> datetime:
         return datetime.combine(now.astimezone(ET).date(), datetime.min.time(), tzinfo=ET).astimezone(UTC)
@@ -340,9 +344,6 @@ class Pipeline:
 
     def _pings_today(self, now: datetime) -> int:
         return self._sent_since("catalyst,halt_us,halt_ca,mover", self._day_start(now))
-
-    def _ping_allowed(self) -> bool:
-        return not self.quality.enabled or self._pings_today(self.clock()) < self.quality.max_pings_per_day
 
     # --------------------------------------------------------------- ingestion
     async def process(self, item: NewsItem, fetch_body: bool = True) -> ProcessResult:
@@ -496,8 +497,9 @@ class Pipeline:
             score_id=score_id,
         )
         good = _TIER_RANK[score.tier] <= _TIER_RANK[self.min_tier]
-        held = hold_reason(features, score, self.quality) if self.quality.enabled else None
-        if self.notifier is not None and good and held is None:
+        if self.quality.enabled:
+            good = good and is_big_enough(features.market_cap_usd, features.adv20_usd, self.quality)
+        if self.notifier is not None and good:
             result.alerted = await self._alert(item, cat, features, score, score_id)
             if result.alerted and settings.notifier.recheck:
                 halted = features.halt.status == HaltStatus.HALTED
@@ -506,14 +508,10 @@ class Pipeline:
                         news=item, catalyst=cat, catalyst_id=catalyst_id, tier=score.tier,
                         price=features.last_price, was_halted=halted, created=now,
                     )  # fmt: skip
-        elif self.notifier is not None and settings.notifier.recheck and (
-            arbitrage_pending(cat, features)
-            or (good and is_big_enough(features.market_cap_usd, features.adv20_usd, self.quality))  # en attente : le marché confirmera-t-il ?
-        ):  # fmt: skip
+        elif self.notifier is not None and settings.notifier.recheck and arbitrage_pending(cat, features):
             self._rechecks[score_id] = RecheckItem(
                 news=item, catalyst=cat, catalyst_id=catalyst_id, tier=score.tier, price=features.last_price,
                 was_halted=features.halt.status == HaltStatus.HALTED, created=now, silent=True,
-                in_session=features.session_state == "OPEN",
             )  # fmt: skip
         return result
 
@@ -553,13 +551,9 @@ class Pipeline:
     ) -> bool:
         assert self.notifier is not None
         wants_analysis = self._wants_analysis(score)
-        if self.quality.enabled and score.tier != Tier.A:
-            if not self._ping_allowed():
-                self._log_held(item, score, score_id, "maximum d'alertes du jour atteint")
-                return False
-            if wants_analysis and self.quality.ai_gate and len(self._background) < self.cfg.settings.analyst.max_pending:
-                self._spawn(self._alert_after_ai(item, cat, feat, score, score_id))
-                return False  # l'alerte partira si l'IA ne l'écarte pas
+        if self.quality.enabled:  # valider prend jusqu'à quelques minutes : la surveillance continue pendant ce temps
+            self._spawn(self._verify_then_alert(item, cat, feat, score, score_id, wants_analysis))
+            return False
         return await self._send_alert(item, cat, feat, score, score_id, wants_analysis)
 
     def _log_held(self, item: NewsItem, score: ScoreResult, score_id: int, reason: str) -> None:
@@ -567,32 +561,101 @@ class Pipeline:
         log.info("alerte retenue (%s) : %s", reason, item.title[:80])
         self.db.insert_alert(
             score_id=score_id, news_id=item.db_id, kind="held", tier=score.tier.value, channel=self.notifier.channel, t_alert=self.clock(),
-            latency_seconds=None, delivered=False, error=reason, payload=None,
+            latency_seconds=None, delivered=False, error=reason[:500], payload=None,
         )  # fmt: skip
 
-    async def _alert_after_ai(self, item: NewsItem, cat: Catalyst, feat: MarketFeatures, score: ScoreResult, score_id: int) -> None:
-        """Alerte B : l'IA lit d'abord. Si elle la juge sans intérêt, rien n'est envoyé ; en cas de panne, l'alerte part quand même."""
-        assert self.analyst is not None
-        result: WorkflowResult | None = None
+    async def _ask_ai(self, call, title: str):  # noqa: ANN001, ANN202
         try:
-            result = await asyncio.wait_for(self.analyst.analyze(item, cat, feat, score), self.quality.ai_gate_timeout_seconds)
+            return await asyncio.wait_for(call, self.quality.ai_timeout_seconds)
         except TimeoutError:
-            log.warning("avis de l'IA trop long pour %r : alerte envoyée sans lui", item.title)
+            log.warning("IA trop lente pour %r", title)
         except Exception:
-            log.exception("avis de l'IA en échec pour %r : alerte envoyée sans lui", item.title)
-        if result is not None and (result.stopped_by_filter or (result.analysis is not None and result.analysis.avis == "IGNORER")):
-            why = result.analysis.avis_raison if result.analysis else (result.triage.raison if result.triage else "")
-            self._log_held(item, score, score_id, f"écartée par l'IA : {why}"[:500])
+            log.exception("IA en échec pour %r", title)
+        return None
+
+    async def _verify_then_alert(
+        self, item: NewsItem, cat: Catalyst, feat: MarketFeatures, score: ScoreResult, score_id: int, wants_analysis: bool
+    ) -> None:
+        """Seule une information confirmée part en direct ; une information incertaine attend la liste du soir, étiquetée."""
+        try:
+            check = await self.verify(item, cat)
+        except Exception:
+            log.exception("validation en échec pour %r", item.title)
+            self._log_held(item, score, score_id, "validation impossible")
             return
-        if not self._ping_allowed():  # d'autres alertes sont parties pendant la lecture
-            self._log_held(item, score, score_id, "maximum d'alertes du jour atteint")
+        if check.state != "CONFIRMEE":
+            self._log_held(item, score, score_id, f"{check.state} : " + " ; ".join(check.problems()))
             return
-        if await self._send_alert(item, cat, feat, score, score_id, wants_analysis=False) and result is not None:
+        result: WorkflowResult | None = None
+        if wants_analysis and self.quality.ai_gate and score.tier != Tier.A:
+            assert self.analyst is not None
+            result = await self._ask_ai(self.analyst.analyze(item, cat, feat, score), item.title)
+            if result is not None and (result.stopped_by_filter or (result.analysis is not None and result.analysis.avis == "IGNORER")):
+                why = result.analysis.avis_raison if result.analysis else (result.triage.raison if result.triage else "")
+                self._log_held(item, score, score_id, f"sans intérêt selon l'IA : {why}")
+                return
+        later = wants_analysis and (score.tier == Tier.A or not self.quality.ai_gate)
+        if not await self._send_alert(item, cat, feat, score, score_id, wants_analysis=later, check=check):
+            return
+        if result is not None:
             await self._post_analysis(item, cat, score, score_id, result)
+        halted = feat.halt.status == HaltStatus.HALTED
+        if self.cfg.settings.notifier.recheck and (halted or feat.session_state != "OPEN"):
+            row = self.db.query("SELECT catalyst_id FROM scores WHERE id = ?", (score_id,))
+            if row:
+                self._rechecks[score_id] = RecheckItem(
+                    news=item, catalyst=cat, catalyst_id=row[0]["catalyst_id"], tier=score.tier, price=feat.last_price, was_halted=halted,
+                    created=self.clock(),
+                )  # fmt: skip
+
+    async def verify(self, item: NewsItem, cat: Catalyst) -> Verification:
+        """Contrôles gratuits d'abord, puis deuxième source, puis relecture par l'IA. Le résultat est gardé pour la liste du soir."""
+        q = self.quality
+        check = verify_news(item, cat, self.db, max_age_hours=q.max_news_age_hours, recycled_days=q.recycled_days)
+        if check.state != "REJETEE":
+            earlier = await self._seen_in_press(item, cat)
+            if earlier:
+                check.add("nouveauté", "FAIL", f"déjà dans la presse le {earlier[:10]}")
+        if check.state != "REJETEE" and q.second_source:
+            await self._find_filing(item, cat, check)
+        if check.state != "REJETEE" and q.ai_fact_check and self.analyst is not None:
+            claims = news_claims(cat)
+            answer = await self._ask_ai(self.analyst.check_facts(claims, item.text), item.title)
+            apply_fact_check(check, claims, answer, item.text, cat.monetary_value)
+        self.db.save_verification(f"news:{item.db_id}", check.model_dump_json(), self.clock())
+        return check
+
+    async def _seen_in_press(self, item: NewsItem, cat: Catalyst) -> str | None:
+        assert cat.listing is not None and item.t_published is not None
+        words = " ".join(normalize_ws(item.title).split()[:12]).replace('"', "")
+        params = {"q": f"{words} when:1y", "hl": "en-US", "gl": "US", "ceid": "US:en"}
+        try:
+            resp = await self.http.get("https://news.google.com/rss/search", params=params, follow_redirects=True)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:  # source en panne : les autres contrôles restent
+            log.info("recherche d'une annonce antérieure impossible : %r", exc)
+            return None
+        return recycled_in_press(item.title, item.t_published, parse_headlines(resp.content))
+
+    async def _find_filing(self, item: NewsItem, cat: Catalyst, check: Verification) -> None:
+        """Dépôt SEC de la même annonce. Absence normale : une société a quatre jours ouvrables pour déposer."""
+        assert cat.listing is not None and item.t_published is not None
+        if cat.listing.is_canadian:
+            return
+        try:
+            for form in ("8-K", "6-K"):
+                for filing in (await self.edgar.recent_filings(cat.listing.symbol, item.t_published - timedelta(days=1), form=form))[:3]:
+                    for url in await self.edgar.documents(filing.url) if filing.url else []:
+                        if same_announcement(item.title, cat.monetary_value, await self.edgar.text(url)):
+                            check.second_source, check.second_source_url = f"dépôt {filing.form} à la SEC", url
+                            return
+        except httpx.HTTPError as exc:
+            log.info("deuxième source SEC indisponible pour %s : %r", cat.listing.symbol, exc)
 
     async def _send_alert(
-        self, item: NewsItem, cat: Catalyst, feat: MarketFeatures, score: ScoreResult, score_id: int, wants_analysis: bool
-    ) -> bool:
+        self, item: NewsItem, cat: Catalyst, feat: MarketFeatures, score: ScoreResult, score_id: int, wants_analysis: bool,
+        check: Verification | None = None,
+    ) -> bool:  # fmt: skip
         assert self.notifier is not None
         t_alert = self.clock()
         origin = item.t_published or item.t_seen
@@ -600,6 +663,8 @@ class Pipeline:
         messages = build_alert_messages(
             item, cat, feat, score, latency_seconds=latency, score_id=score_id, analyst_pending=wants_analysis
         )
+        if check is not None:
+            messages[0]["content"] = f"{messages[0]['content']}\n{check.line()}"[:2000]
         ok, err = await self.notifier.send(messages)
         if not ok:
             log.warning("alerte non livrée (%s) : %s", self.notifier.channel, err)
@@ -679,10 +744,6 @@ class Pipeline:
             return now - item.resumed_seen_at >= timedelta(minutes=RESUME_SETTLE_MINUTES)
         if state != "OPEN":
             return False
-        if item.in_session:  # cours retardés (Canada, 15 min) : on attend d'autant plus
-            delay = self.cfg.settings.market.delay_for(item.catalyst.listing.yahoo_symbol)
-            if now - item.created < timedelta(minutes=self.quality.confirm_after_minutes + delay):
-                return False
         return minutes is not None and minutes >= cfg.recheck_after_open_minutes
 
     async def run_rechecks(self, now: datetime | None = None) -> int:
@@ -690,7 +751,7 @@ class Pipeline:
         max_age = timedelta(hours=self.cfg.settings.notifier.recheck_max_age_hours)
         done = 0
         for score_id, item in list(self._rechecks.items()):
-            if now - item.created > (timedelta(hours=HELD_MAX_AGE_HOURS) if item.silent and self.quality.enabled else max_age):
+            if now - item.created > max_age:
                 self._rechecks.pop(score_id, None)
                 continue
             if not self._recheck_due(item, now):
@@ -714,11 +775,13 @@ class Pipeline:
             return
         if item.silent:
             # Pas d'alerte à la publication : on n'écrit que si le suivi atteint le niveau minimal (ex. arbitrage mesurable)
-            held = hold_reason(feat, score, self.quality) if self.quality.enabled else None
-            if _TIER_RANK[score.tier] <= _TIER_RANK[self.min_tier] and held is None:
+            big = not self.quality.enabled or is_big_enough(feat.market_cap_usd, feat.adv20_usd, self.quality)
+            if _TIER_RANK[score.tier] <= _TIER_RANK[self.min_tier] and big:
                 await self._alert(item.news, cat, feat, score, score_id)
                 log.info("suivi silencieux %s : niveau %s atteint, alerte transmise", cat.listing.yahoo_symbol, score.tier.value)
             return
+        if self.quality.enabled and score.tier == item.tier and Flag.MARKET_DISAGREES not in score.flags:
+            return  # rien de neuf : pas de deuxième message
         messages = build_alert_messages(
             item.news, cat, feat, score, latency_seconds=None, score_id=score_id, followup_of=(item.tier, item.price)
         )
@@ -752,7 +815,7 @@ class Pipeline:
             return
         daily = md.daily_bars()[-20:]
         adv_usd = (sum(b.v * b.c for b in daily) / len(daily)) * (rate or 1) if daily else None
-        if self.quality.enabled and not (is_big_enough(mcap_usd, adv_usd, self.quality) and self._ping_allowed()):
+        if self.quality.enabled and not is_big_enough(mcap_usd, adv_usd, self.quality):
             return
         messages = build_us_halt_message(yahoo, None, fmt_time_et(at), mcap_usd, md.last_price, adv_usd, regulator="CIRO")
         ok, err = await self.notifier.send(messages)
@@ -809,7 +872,7 @@ class Pipeline:
                 already = news is not None and self.db.query(
                     "SELECT 1 FROM alerts WHERE news_id = ? AND kind = 'catalyst' AND delivered = 1 LIMIT 1", (news["id"],)
                 )
-                live = self.quality.live_movers and self._ping_allowed() if self.quality.enabled else True
+                live = self.quality.live_movers or not self.quality.enabled
                 if live and (news is not None or filing is not None) and not already and alerted < cfg.max_alerts_per_day and self.notifier:
                     messages = build_mover_message(
                         mover, news, filing, status_label=self._news_status_label(news),
@@ -865,7 +928,7 @@ class Pipeline:
                 continue
             daily = md.daily_bars()[-20:]
             adv_usd = (sum(b.v * b.c for b in daily) / len(daily)) * (rate or 1) if daily else None
-            if self.quality.enabled and not (is_big_enough(mcap_usd, adv_usd, self.quality) and self._ping_allowed()):
+            if self.quality.enabled and not is_big_enough(mcap_usd, adv_usd, self.quality):
                 continue
             messages = build_us_halt_message(symbol, info.reason, fmt_time_et(info.since), mcap_usd, md.last_price, adv_usd)
             ok, err = await self.notifier.send(messages)

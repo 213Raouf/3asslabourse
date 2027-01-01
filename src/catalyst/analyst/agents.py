@@ -33,6 +33,7 @@ from catalyst.extract.deterministic import strip_boilerplate
 from catalyst.models import FLAG_LABELS_FR, Catalyst, MarketFeatures, NewsItem, ScoreResult, Tier
 from catalyst.store.db import Database
 from catalyst.timeutil import iso, utcnow
+from catalyst.verify import FACTS_SCHEMA, FACTS_SYSTEM, FactCheck, build_facts_prompt
 
 if TYPE_CHECKING:
     from catalyst.outcomes.shortlist import Candidate
@@ -403,6 +404,13 @@ class AnalystWorkflow:
         """None = aucun fournisseur n'a répondu (quota, panne) : à redemander plus tard."""
         staged = await self._stage(
             "triage", [], system=JUDGE_SYSTEM, user=build_judge_prompt(facts, text), schema=VERDICT_SCHEMA, model_cls=EventVerdict
+        )  # fmt: skip
+        return staged[0] if staged is not None else None
+
+    # ----------------------------------------------------------------- relecture des faits
+    async def check_facts(self, claims: dict[str, str], text: str) -> FactCheck | None:
+        staged = await self._stage(
+            "analyst", [], system=FACTS_SYSTEM, user=build_facts_prompt(claims, text), schema=FACTS_SCHEMA, model_cls=FactCheck
         )  # fmt: skip
         return staged[0] if staged is not None else None
 

@@ -78,21 +78,29 @@ Copie `.env.example` en `.env` et renseigne au minimum `DISCORD_WEBHOOK_URL`
 .venv/bin/catalyst run
 ```
 
-## Peu d'alertes, mais bonnes
+## Seules les informations validées alertent
 
-Le 2 décembre 2026, le bot a fait 27 envois dans la journée, dont 8 messages d'état et des sociétés de 1 à 20 M$. Depuis, tout est toujours
-enregistré, mais seules deux choses arrivent sur Discord (en plus des événements à venir) :
+Chaque nouvelle de niveau A ou B (société d'au moins 50 M$, 1 M$ échangé par jour) est contrôlée avant d'être montrée (`verify.py`) :
 
-1. **En direct**, 5 par jour au plus : une société d'au moins 50 M$, avec 1 M$ échangé par jour, et une nouvelle de niveau A, ou de niveau B
-   que le **marché confirme** (volume ≥ 3× ou halt, cours qui ne baisse pas) et que l'**IA** n'écarte pas après lecture.
-2. **Le soir à 16 h 15 HE**, un seul message « 📌 À analyser » : 5 titres au plus, du plus au moins intéressant, avec pourquoi, quoi
-   vérifier, la source, le graphique et la recherche X. « Rien d'assez solide » est une réponse normale.
+| Contrôle | Comment | Si ça échoue |
+|---|---|---|
+| Source officielle | fil de presse officiel ou dépôt réglementaire | rejetée |
+| Récente | date de publication connue, 24 h au plus | rejetée |
+| Jamais annoncée | même titre, ou même type et même montant, depuis 90 jours dans la base ; même titre dans Google Actualités | rejetée |
+| Bonne société | nom du communiqué comparé à la fiche boursière | rejetée, ou à confirmer si le nom n'a pas pu être comparé |
+| Faits du texte | l'IA recopie la phrase qui prouve chaque fait (société, type, montant, signature) ; le code vérifie que la phrase existe et contient le montant | contredit : rejetée ; non prouvé : à confirmer |
+| Deuxième source | dépôt SEC avec le même titre ou le même montant (sociétés américaines) | signalé, pas bloquant : la SEC laisse 4 jours ouvrables |
 
-Conséquence voulue : une nouvelle sortie avant l'ouverture attend 6 minutes de séance, et une nouvelle en séance 20 minutes (35 au Canada,
-cours retardés), pour voir si le marché confirme. L'alerte est donc plus sûre, mais plus tardive. Un redémarrage pendant l'attente annule
-l'alerte en direct ; la nouvelle reste candidate à la liste du soir.
+- **✅ Confirmée** (tous les contrôles passent, et l'IA ou un dépôt SEC confirme) : alerte en direct. Elle dit si une deuxième source existe.
+- **🟡 À confirmer** : jamais en direct, seulement dans le message du soir, avec ce qui manque.
+- **Rejetée** : jamais montrée, gardée dans la base avec la raison.
 
-Réglages : section `quality` de `config/settings.yaml` (`enabled: false` rétablit l'ancien comportement).
+Si l'IA est en panne ou absente, seules les nouvelles retrouvées dans un dépôt SEC partent en direct. Un événement à venir contredit par
+son document est écarté ; s'il n'a pas pu être relu, il part avec la mention « À confirmer ».
+
+Le message du soir « 📌 À analyser » (16 h 15 HE, en semaine) donne 5 titres au plus, classés, avec pourquoi, quoi vérifier et les liens.
+
+Limite : un communiqué officiel prouve que la société l'affirme, pas que c'est vrai. Réglages : section `quality` de `config/settings.yaml`.
 
 ## Lire une alerte
 
@@ -130,7 +138,7 @@ Messages envoyés pour une alerte :
 | 1. Alerte | verdict, 4 feux, catalyseur, taille de la nouvelle, prix, plan paper trading |
 | 2. Prompt Grok | vérification sociale sur X (appui long › Copier sur mobile) |
 | 3. **Analyse IA** (1 à 3 min) | un workflow de 3 agents (voir ci-dessous) explique : **le signe, comment l'interpréter, comment ce type de cas est géré par les traders, les pièges, ce qui invaliderait la lecture**. Son avis est affiché à côté du niveau du bot, **il ne le modifie jamais** (le score reste déterministe et rejouable) |
-| 🔁 Suivi | alerte A reçue hors séance : nouveau message 6 min après l'ouverture ; alerte pendant un halt : 5 min après la reprise (même en après-marché) |
+| 🔁 Suivi | seulement si le niveau change ou si le titre baisse ; alerte reçue hors séance : nouveau message 6 min après l'ouverture ; alerte pendant un halt : 5 min après la reprise (même en après-marché) |
 | ⏸ Pré-alerte halt | halt US « nouvelle en attente » (T1, T2, T12, H10) **ou halt CIRO (Canada)** sur une société < 300 M$ : souvent quelques minutes **avant** le communiqué |
 | 📈 Réaction confirmée | **scanner** : action en forte hausse (≥ 8 %, volume ≥ 2,5× une séance normale, assez de $ échangés) **et** nouvelle lue par le bot (même écartée par le filtre) ou dépôt 8-K à la SEC qui l'explique. Dans la liste du soir (en direct avec `quality.live_movers: true`) |
 | ⚠️ Reprise | bot arrêté ≥ 10 min (veille du PC, réseau) : indiqué dans le message du soir |
@@ -156,7 +164,7 @@ séances. D'autres nouvelles peuvent être sorties les mêmes jours : c'est un i
 
 | Message | Quand |
 |---|---|
-| 📅 À venir | dès la découverte, si la date est à 45 jours ou moins (2 nouveautés par jour au plus) |
+| 📅 À venir | dès la découverte, si la date est à 45 jours ou moins (5 nouveautés par jour au plus) |
 | ⏰ Rappel | à J-7 et J-1 |
 | 🗓 Agenda | dimanche à 18 h HE (ou lundi si le bot était éteint) : les 14 prochains jours |
 
@@ -326,7 +334,7 @@ src/catalyst/
   outcomes/             suivi des résultats, rapport
   backtest/             rejeu des seuils
   pipeline.py, cli.py   orchestrateur et ligne de commande
-tests/                  267 tests hors-ligne (+ fixtures/golden)
+tests/                  276 tests hors-ligne (+ fixtures/golden)
 examples/               communiqué et données de marché fictifs pour la démo
 ```
 
