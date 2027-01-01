@@ -1,0 +1,33 @@
+# Une seule exécution par PR, à son ouverture : les commits suivants ne relancent rien (bouton « Run workflow » au besoin).
+# Un seul job court : GitHub arrondit chaque job à la minute supérieure.
+name: CI
+
+on:
+  pull_request:
+    types: [opened]
+    paths: ["src/**", "tests/**", "config/**", "pyproject.toml", ".github/workflows/ci.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  essentiel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -q -e ".[dev]"
+      - name: Tests importants (alertes, événements, lecture des nouvelles, calculs)
+        run: >
+          python -m pytest -q -k "not anthropic"
+          tests/test_pipeline.py tests/test_events.py tests/test_ingest.py
+          tests/test_halts_notify.py tests/test_quant.py tests/test_extract.py
+      - name: Les API existent encore
+        if: ${{ !cancelled() }}
+        run: catalyst check-apis

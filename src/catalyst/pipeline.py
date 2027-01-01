@@ -16,6 +16,7 @@ from datetime import timedelta, datetime
 import httpx
 
 from catalyst.config import AppConfig
+from catalyst.events.radar import EventRadar, hints_at_event
 from catalyst.extract.deterministic import parse, rules_extraction, ticker_context
 from catalyst.extract.llm import LLMExtractor
 from catalyst.extract.validate import build_catalyst, check_against_market
@@ -137,6 +138,10 @@ class Pipeline:
         self.min_tier = Tier(cfg.settings.notifier.min_tier)
         self.started_at = clock()
         self.edgar = EdgarClient(http, cfg.sources.user_agent)
+        self.events = EventRadar(
+            cfg, db, provider=provider, fx=fx, notifier=notifier, http=http, edgar=self.edgar, clock=clock,
+            analyst=analyst,
+        )
         self._last_cycle_at: datetime | None = None
         self._feed_last_ok: dict[str, datetime] = {}
         self.overflows: list[tuple[str, datetime]] = []  # (flux, heure) : flux saturé, communiqués probablement perdus
@@ -217,6 +222,10 @@ class Pipeline:
                 await self.maybe_scan()
             except Exception:  # le scanner est un complément : il ne doit jamais arrêter la surveillance
                 log.exception("scanner de marché en échec")
+            try:
+                await self.events.tick()
+            except Exception:  # le radar d'événements ne doit jamais arrêter la surveillance
+                log.exception("radar d'événements en échec")
             try:
                 await self.maybe_send_digest()
             except Exception:  # un bilan raté ne doit jamais arrêter la surveillance
@@ -312,6 +321,13 @@ class Pipeline:
         kw = self.keywords.match_item(item.title, item.summary)
         if not kw.passed:
             news_id = self.db.insert_news(item, thash, NewsStatus.FILTERED, keyword_hits=kw.hits())
+            if not kw.excluded:
+                if fetch_body and self.fetch_bodies and item.url and not item.body and hints_at_event(item):
+                    try:
+                        item.body = await fetch_full_text(self.http, item.url)
+                    except httpx.HTTPError as exc:
+                        log.info("texte complet indisponible pour %r : %r", item.title, exc)
+                self._register_events(item)
             return ProcessResult(status=NewsStatus.FILTERED, news_id=news_id)
 
         notes: list[str] = []
@@ -321,9 +337,18 @@ class Pipeline:
             except httpx.HTTPError as exc:
                 notes.append(f"texte complet indisponible : {exc!r}")
         item.db_id = self.db.insert_news(item, thash, NewsStatus.NEW, keyword_hits=kw.hits())
+        self._register_events(item)
         result = await self.analyze(item, kw, now=now)
         result.notes.extend(notes)
         return result
+
+    def _register_events(self, item: NewsItem) -> None:
+        if not self.cfg.settings.events.enabled:
+            return
+        try:
+            self.events.register(item)
+        except Exception:  # une date mal lue ne doit pas empêcher l'alerte principale
+            log.exception("événements à venir illisibles dans %r", item.title)
 
     # ------------------------------------------------------------- analyse
     async def analyze(self, item: NewsItem, kw: KeywordResult | None = None, *, now: datetime | None = None) -> ProcessResult:

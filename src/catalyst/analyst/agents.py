@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from catalyst.analyst.backends import LLMBackend, LLMResult, Source, build_backend, extract_json
 from catalyst.analyst.dossier import Dossier, Fetcher, gather_dossier, yfinance_fetch
+from catalyst.analyst.event_judge import JUDGE_SYSTEM, VERDICT_SCHEMA, EventVerdict, build_judge_prompt
 from catalyst.analyst.gateway import ErrorKind, Gateway, GatewayError
 from catalyst.config import AnalystConfig
 from catalyst.extract.deterministic import strip_boilerplate
@@ -392,6 +393,14 @@ class AnalystWorkflow:
         out.analysis = staged[0]
         return out
 
+    # ----------------------------------------------------------------- événement à venir sans montant
+    async def judge_event(self, facts: dict[str, Any], text: str) -> EventVerdict | None:
+        """None = aucun fournisseur n'a répondu (quota, panne) : à redemander plus tard."""
+        staged = await self._stage(
+            "triage", [], system=JUDGE_SYSTEM, user=build_judge_prompt(facts, text), schema=VERDICT_SCHEMA, model_cls=EventVerdict
+        )  # fmt: skip
+        return staged[0] if staged is not None else None
+
     # ----------------------------------------------------------------- test de connexion minimal
     async def self_test(self) -> list[tuple[str, str, bool, str]]:
         """Un appel minimal par (fournisseur, modèle) : vérifie clé, nom du modèle, niveau de réflexion et sortie JSON."""
@@ -444,12 +453,12 @@ def build_analyst(cfg: AnalystConfig, db: Database) -> AnalystWorkflow | None:
         backend = build_backend(name, cfg)
         if backend is None:
             continue
-        pcfg = cfg.gemini if name == "gemini" else cfg.anthropic
+        pcfg = {"claude_code": cfg.claude_code, "gemini": cfg.gemini}.get(name, cfg.anthropic)
         providers.append(
             (backend, Gateway(name, requests_per_minute=pcfg.requests_per_minute, max_concurrency=pcfg.max_concurrency, retry=cfg.retry))
         )
     if not providers:
-        log.warning("analyste IA inactif : aucun fournisseur utilisable (clés GEMINI_API_KEY / ANTHROPIC_API_KEY absentes)")
+        log.warning("analyste IA inactif : aucun fournisseur utilisable (ni Claude Code, ni GEMINI_API_KEY, ni ANTHROPIC_API_KEY)")
         return None
     log.info(
         "analyste IA actif : %s (principal : %s)%s",

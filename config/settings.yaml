@@ -48,6 +48,26 @@ scanner:
     us: {min_change_pct: 8, min_rvol: 2.5, min_price: 1.0, min_dollar_volume: 2000000, min_market_cap: 50000000}
     ca: {min_change_pct: 8, min_rvol: 2.5, min_price: 0.10, min_dollar_volume: 300000, min_market_cap: 20000000}
 
+# Radar d'événements À VENIR : dates futures annoncées dans les communiqués, 8-K de toutes les sociétés américaines et dates
+# saisies dans config/events.yaml. 1er message à la découverte, rappels à J-7 et J-1, agenda le dimanche soir.
+events:
+  enabled: true
+  alert_horizon_days: 45
+  reminder_days: [7, 1]
+  max_alerts_per_day: 5             # nouveaux événements ; les rappels passent toujours
+  # Seuil « majeur » : tout le marché est lu, mais seuls ces événements alertent
+  min_market_cap_usd: 300000000     # société d'au moins 300 M$
+  min_dollar_volume_usd: 5000000    # au moins 5 M$ échangés par jour
+  min_amount_to_cap: 0.05           # contrat / échéance : montant ≥ 5 % de la valeur de la société…
+  min_amount_usd: 1000000000        # … ou ≥ 1 G$
+  regulatory_max_cap_usd: 20000000000   # décision FDA et autres : société de 20 G$ ou moins
+  # Contrat sans montant : l'IA (Gemini ou Claude, réglés dans `analyst`) dit s'il est majeur, avec l'historique de la société
+  ai_judge: true
+  ai_max_per_day: 10
+  market_scan: true                 # 8-K de toutes les sociétés américaines, toutes les heures
+  weekly_agenda: true
+  sec_enabled: true                 # User-Agent : SEC_USER_AGENT dans .env
+
 system:
   # Windows : empêche la mise en veille AUTOMATIQUE pendant `catalyst run` (le 27/11, veille de 13 h 49 à 19 h 13).
   # Capot fermé ou bouton d'alimentation : la veille reste possible (régler les options d'alimentation).
@@ -57,7 +77,7 @@ system:
 # (signe, interprétation, gestion typique, pièges). Ne modifie jamais le niveau A/B/C (score déterministe, rejouable).
 analyst:
   enabled: true
-  providers: [gemini, anthropic]   # le 1er utilisable = principal ; les suivants = secours (quota épuisé, panne)
+  providers: [claude_code, gemini, anthropic]   # le 1er utilisable = principal ; les suivants = secours (quota épuisé, panne)
   min_tier: B                      # analyse les alertes A et B
   triage: true                     # agent 1 : écarte le bruit (les alertes A passent toujours)
   research: true                   # agent 2 : recherche web, SEULEMENT si un fournisseur la propose
@@ -70,6 +90,13 @@ analyst:
     base_delay_seconds: 2
     max_wait_seconds: 90
     total_deadline_seconds: 300
+  claude_code:                     # Claude Code sur ce PC, connecté au forfait : aucune clé (ignoré s'il n'est pas installé)
+    enabled: true
+    command: claude                # ou le chemin complet
+    max_concurrency: 1
+    models: {triage: haiku, research: sonnet, analyst: sonnet}   # opus possible, mais use le forfait plus vite
+    effort: {triage: low, research: low, analyst: medium}
+    timeout_seconds: 180
   gemini:                          # clé : GEMINI_API_KEY
     enabled: true
     requests_per_minute: 5         # on reste SOUS la limite par minute ; vérifier la vôtre : aistudio.google.com/rate-limit

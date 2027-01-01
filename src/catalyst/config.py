@@ -6,11 +6,13 @@ Les secrets (webhook Discord, clés API) ne sont JAMAIS dans les YAML : variable
 from __future__ import annotations
 
 import os
+from datetime import date
 from pathlib import Path
 
 import yaml
 from pydantic import BaseModel, Field
 
+from catalyst.events.extract import EventKind
 from catalyst.models import EventType, Firmness, SourceTier
 
 
@@ -103,6 +105,54 @@ class ScannerConfig(BaseModel):
     )
 
 
+class EventsConfig(BaseModel):
+    """Radar d'événements à venir (voir events/radar.py)."""
+
+    enabled: bool = True
+    check_interval_minutes: float = 15.0
+    extract_horizon_days: int = 120  # dates enregistrées jusqu'à N jours d'avance
+    alert_horizon_days: int = 45  # 1er message dès que l'événement est à N jours ou moins
+    reminder_days: list[int] = Field(default_factory=lambda: [7, 1])
+    max_alerts_per_day: int = 5  # nouveaux événements (les rappels ne comptent pas)
+    # « Majeur » (hors liste de suivi et dates saisies à la main) : voir events/major.py
+    min_market_cap_usd: float = 300e6
+    min_dollar_volume_usd: float = 5e6
+    min_amount_to_cap: float = 0.05  # montant en jeu ≥ 5 % de la valeur de la société…
+    min_amount_usd: float = 1e9  # … ou ≥ 1 G$ dans l'absolu
+    regulatory_max_cap_usd: float = 20e9  # au-delà, la décision sur UN produit fait peu bouger le titre
+    weekly_agenda: bool = True
+    sec_enabled: bool = True
+    sec_interval_hours: float = 6.0
+    sec_lookback_days: int = 60
+    # Contrat ou condition SANS montant : avis de l'IA (fournisseurs de `analyst`) ; sans IA, réaction aux contrats passés
+    ai_judge: bool = True
+    ai_max_per_day: int = 10
+    history_contracts: int = 8  # contrats passés retrouvés et mesurés, sur un an
+    history_min_measured: int = 3
+    history_min_move_ratio: float = 1.5  # sans IA : réaction médiane ≥ 1,5 × le mouvement quotidien normal = majeur
+    market_scan: bool = True  # recherche plein texte dans les 8-K de TOUTES les sociétés américaines
+    market_scan_hours: float = 1.0
+    market_lookback_days: int = 21  # premier passage
+    regulatory_lookback_days: int = 90  # une date FDA est annoncée des mois à l'avance
+
+
+class ManualEvent(BaseModel):
+    symbol: str
+    date: date
+    kind: EventKind
+    title: str
+    details: str = ""
+    url: str | None = None
+    by: bool = False
+
+
+class EventsFile(BaseModel):
+    """config/events.yaml : liste de suivi et dates saisies à la main."""
+
+    watchlist: list[str] = Field(default_factory=list)
+    events: list[ManualEvent] = Field(default_factory=list)
+
+
 class SystemConfig(BaseModel):
     # Windows : empêche la mise en veille automatique tant que `catalyst run` tourne (le 27/11/2026, le PC s'est endormi
     # de 13 h 49 à 19 h 13 : aucune nouvelle lue). Ne bloque pas une veille demandée (capot fermé, bouton).
@@ -150,13 +200,25 @@ class AnthropicAnalystConfig(BaseModel):
     timeout_seconds: float = 240.0
 
 
+class ClaudeCodeConfig(BaseModel):
+    """Claude Code installé et connecté sur ce PC : utilise le forfait Claude, sans clé API. Ignoré s'il n'est pas installé."""
+
+    enabled: bool = True
+    command: str = "claude"  # ou le chemin complet
+    requests_per_minute: float = 0.0
+    max_concurrency: int = 1
+    models: dict[str, str] = Field(default_factory=lambda: {"triage": "haiku", "research": "sonnet", "analyst": "sonnet"})
+    effort: dict[str, str] = Field(default_factory=lambda: {"triage": "low", "research": "low", "analyst": "medium"})
+    timeout_seconds: float = 180.0
+
+
 class AnalystConfig(BaseModel):
     """Workflow d'analyse IA en 3 agents (filtre -> recherche -> analyste). Ne change JAMAIS le niveau A/B/C."""
 
     enabled: bool = True
     # Ordre de préférence : le premier fournisseur utilisable est le principal, les suivants servent de secours
     # (quota du jour épuisé, service indisponible après les nouvelles tentatives).
-    providers: list[str] = Field(default_factory=lambda: ["gemini", "anthropic"])
+    providers: list[str] = Field(default_factory=lambda: ["claude_code", "gemini", "anthropic"])
     min_tier: str = "B"
     triage: bool = True  # agent 1 : écarte le bruit avant de dépenser les appels coûteux (les alertes A passent toujours)
     research: bool = True  # agent 2 : recherche web (seulement si un fournisseur la propose)
@@ -164,6 +226,7 @@ class AnalystConfig(BaseModel):
     max_tokens: int = 16000
     dossier_timeout_seconds: float = 25.0
     retry: RetryConfig = Field(default_factory=RetryConfig)
+    claude_code: ClaudeCodeConfig = Field(default_factory=ClaudeCodeConfig)
     gemini: GeminiConfig = Field(default_factory=GeminiConfig)
     anthropic: AnthropicAnalystConfig = Field(default_factory=AnthropicAnalystConfig)
 
@@ -213,6 +276,7 @@ class Settings(BaseModel):
     analyst: AnalystConfig = Field(default_factory=AnalystConfig)
     scanner: ScannerConfig = Field(default_factory=ScannerConfig)
     system: SystemConfig = Field(default_factory=SystemConfig)
+    events: EventsConfig = Field(default_factory=EventsConfig)
 
 
 class MaterialityConfig(BaseModel):
@@ -409,6 +473,7 @@ class AppConfig(BaseModel):
     keywords: KeywordConfig = Field(default_factory=KeywordConfig)
     thresholds: Thresholds = Field(default_factory=Thresholds)
     margins: SectorMargins = Field(default_factory=SectorMargins)
+    events: EventsFile = Field(default_factory=EventsFile)
 
     # --- secrets (environnement uniquement) ---
     @property
@@ -452,4 +517,5 @@ def load_config(config_dir: str | Path = "config") -> AppConfig:
         keywords=KeywordConfig.model_validate(_load_yaml(base / "keywords.yaml")),
         thresholds=Thresholds.model_validate(_load_yaml(base / "thresholds.yaml")),
         margins=SectorMargins.model_validate(_load_yaml(base / "sector_margins.yaml")),
+        events=EventsFile.model_validate(_load_yaml(base / "events.yaml")),
     )

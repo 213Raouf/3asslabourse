@@ -1,0 +1,38 @@
+# Radar d'événements à venir.
+#
+# Tout le marché est lu automatiquement (communiqués + 8-K de toutes les sociétés américaines) : rien à remplir ici.
+# watchlist : facultatif. Un titre listé alerte pour TOUTE date, même mineure.
+# events    : dates à ajouter à la main (réunion locale, date lue dans un journal). kind : CONTRACT, REGULATORY, VOTE,
+#             HEARING, DEADLINE. by: true = « au plus tard le ». Relu au redémarrage du bot.
+
+watchlist: []
+
+events:
+  - symbol: FRMI
+    date: 2027-01-06
+    kind: CONTRACT
+    by: true
+    title: "Fermi America : subvention nucléaire du Texas, jusqu'à 50 M$, à signer"
+    details: "The award is contingent upon, among other things, Fermi TX Nuclear, LLC accepting the formal grant award agreement and executing the agreement no later than January 6, 2027."
+    url: https://www.stocktitan.net/news/FRMI/fermi-america-selected-for-up-to-50-million-state-of-texas-advanced-8g6q94coddzt.html
+  - symbol: FRMI
+    date: 2027-01-31
+    kind: DEADLINE
+    by: true
+    title: "Fermi America : accord client à fournir au prêteur, sinon remboursement anticipé"
+    details: "In the event the Agent has not received an executed copy of an Approved Customer Agreement by January 31, 2027, Borrower shall prepay each Note in full."
+    url: https://www.sec.gov/Archives/edgar/data/2071778/000121390026134036/0001213900-26-134036-index.htm
+  - symbol: FRMI
+    date: 2027-02-10
+    kind: DEADLINE
+    by: true
+    title: "Fermi America : financement de 400 MW à conclure, sinon défaut sur le prêt des turbines"
+    details: "Prêt des turbines : 444,9 M$ dus au 30 septembre 2026 (résumé d'article, à confirmer dans le 10-Q)."
+    url: https://www.stocktitan.net/articles/fermi-frmi-hyperscaler-sublease-signed-march-31-2027
+  - symbol: FRMI
+    date: 2027-03-31
+    kind: DEADLINE
+    by: true
+    title: "Fermi America : le client de 605 MW peut se retirer si les derniers termes ne sont pas signés"
+    details: "Si le client part, Texas Tech peut aussi mettre fin au bail du terrain (résumé d'article)."
+    url: https://www.stocktitan.net/articles/fermi-frmi-hyperscaler-sublease-signed-march-31-2027

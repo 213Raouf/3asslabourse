@@ -200,14 +200,18 @@ class Gateway:
                 self._reward()
                 return result
 
+    def _recheck_at(self, exc: LLMCallError) -> datetime | None:
+        return self._wall() + timedelta(seconds=exc.retry_after) if exc.retry_after else None
+
     def _handle_error(self, exc: LLMCallError, attempt: int, started: float, deadline: float, label: str) -> None:
         """Décide : lever (fatal / épuisé) ou retourner (l'appelant boucle et réessaie après l'attente enregistrée)."""
         tag = f"{self.name}{':' + label if label else ''}"
         if exc.kind == ErrorKind.DAILY_QUOTA:
-            self._disable(next_pacific_midnight(self._wall()), "quota du jour épuisé", ErrorKind.DAILY_QUOTA)
+            until = self._recheck_at(exc) or next_pacific_midnight(self._wall())
+            self._disable(until, "quota épuisé", ErrorKind.DAILY_QUOTA)
             raise GatewayError(self.name, exc.kind, exc.message, permanent=True) from exc
         if exc.kind == ErrorKind.AUTH:
-            self._disable(None, "clé API refusée ou invalide", ErrorKind.AUTH)
+            self._disable(self._recheck_at(exc), "connexion ou clé API refusée", ErrorKind.AUTH)
             raise GatewayError(self.name, exc.kind, exc.message, permanent=True) from exc
         if exc.kind not in RETRYABLE:
             raise GatewayError(self.name, exc.kind, exc.message) from exc

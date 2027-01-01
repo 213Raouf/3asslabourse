@@ -43,7 +43,7 @@ python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 ```
 
-Optionnel, pour l'analyste IA (Gemini et/ou Claude) et l'extracteur Claude :
+Optionnel, pour l'analyste IA par API (Gemini et/ou Claude ; inutile avec Claude Code) et l'extracteur Claude :
 
 ```bash
 .venv/bin/pip install -e ".[llm]"
@@ -119,6 +119,44 @@ Messages envoyés pour une alerte :
 | 📈 Réaction confirmée | **scanner** : action en forte hausse (≥ 8 %, volume ≥ 2,5× une séance normale, assez de $ échangés) **et** nouvelle lue par le bot (même écartée par le filtre) ou dépôt 8-K à la SEC qui l'explique. Niveau B, profil PROBABLE |
 | ⚠️ Reprise | le bot reprend après ≥ 10 min sans lecture (veille du PC, réseau) : durée du trou |
 
+### 📅 Radar d'événements à venir
+
+Le reste du bot réagit à ce qui vient de sortir ; le radar prévient **avant**. Il cherche dans chaque communiqué les dates
+futures (« executing the agreement no later than January 6, 2027 »), et toutes les heures dans les **8-K de toutes les
+sociétés américaines** (recherche plein texte de la SEC). Aucune liste de titres à remplir.
+
+Tout est enregistré, mais seuls les événements **majeurs** alertent (`events/major.py`, réglable dans `settings.yaml`) :
+
+- société d'au moins 300 M$, avec au moins 5 M$ échangés par jour ;
+- et soit une décision réglementaire datée (FDA…) pour une société de 20 G$ ou moins ;
+- soit un contrat, une audience ou une date limite dont le montant pèse au moins 5 % de la société, ou 1 G$ ;
+- soit un contrat ou une condition **sans montant** que l'IA juge majeur (10 avis par jour au plus, un seul appel au modèle
+  léger par événement ; fournisseurs de la section `analyst`, donc sans clé avec Claude Code, ou gratuit avec Gemini). Sans IA, le bot se sert des
+  contrats passés : majeur si l'action y a bougé d'au moins 1,5 fois un jour normal (médiane sur 3 annonces ou plus).
+
+Pour un contrat ou une date limite, l'alerte montre aussi les **contrats passés** de la société (titres de Google
+Actualités sur un an, États-Unis et Canada) et la réaction de l'action, de la veille de l'annonce au lendemain, puis sur 5
+séances. D'autres nouvelles peuvent être sorties les mêmes jours : c'est un indice, pas une preuve.
+
+| Message | Quand |
+|---|---|
+| 📅 À venir | dès la découverte, si la date est à 45 jours ou moins (5 nouveautés par jour au plus) |
+| ⏰ Rappel | à J-7 et J-1 |
+| 🗓 Agenda | dimanche à 18 h HE (ou lundi si le bot était éteint) : les 14 prochains jours |
+
+Chaque alerte donne la phrase source, la **tendance** (5 et 20 séances, moyenne 50 j, volume), les deux scénarios et quoi
+faire pour éviter l'événement. **Le bot connaît la date, pas le résultat.**
+
+```bash
+.venv/bin/catalyst events --dry-run
+```
+
+`--all` affiche aussi les événements mineurs. Le premier passage lit environ 200 documents SEC (2 minutes).
+
+Limites : les dépôts canadiens (SEDAR+) ne sont pas
+lus, seulement les communiqués. Une réunion annoncée seulement dans un journal local s'ajoute à la main dans
+`config/events.yaml`.
+
 ### L'analyste IA : 3 agents plutôt qu'une requête
 
 ```
@@ -137,8 +175,16 @@ dossier (code, 0 appel IA) ─► ① FILTRE ─► ② CHERCHEUR ─► ③ ANA
 
 | | Clé dans `.env` | Recherche web | Remarques |
 |---|---|---|---|
+| **Claude Code** | aucune : `claude` installé sur ce PC et connecté | non | passe par le forfait Claude ; compte dans ses limites d'utilisation |
 | **Gemini** | `GEMINI_API_KEY` ([AI Studio](https://aistudio.google.com/api-keys)) | non sur le plan gratuit (`gemini.google_search: true` avec la facturation) | plan gratuit : limites par minute **et** par jour, par modèle |
 | **Claude** | `ANTHROPIC_API_KEY` | oui | secours ou principal |
+
+**Claude Code sans clé API.** Installer [Claude Code](https://code.claude.com/docs/en/setup), lancer `claude` une fois pour se
+connecter avec le compte du forfait, puis `catalyst ai-check`. Le bot lance alors `claude -p` tout seul, un appel à la fois :
+- une `ANTHROPIC_API_KEY` du `.env` n'est jamais transmise à Claude Code (elle passerait avant le forfait et serait facturée) ;
+- Claude n'a aucun outil : il lit le texte envoyé et répond, sans accès aux fichiers, aux commandes ni au web ;
+- limite du forfait atteinte ou connexion expirée : Gemini, puis l'API Claude si leurs clés existent, prennent le relais et le bot
+  réessaie Claude Code une heure plus tard. Retirer `anthropic` de `analyst.providers` exclut tout appel payant.
 
 **Limites de débit (plan gratuit Gemini)** : une limite par minute ne fait jamais planter le bot.
 1. **Cadence proactive** : `gemini.requests_per_minute` (5 par défaut, à ajuster d'après [aistudio.google.com/rate-limit](https://aistudio.google.com/rate-limit)) : les appels sont espacés pour rester sous la limite ; un 429 réduit la cadence de moitié, elle remonte ensuite.
@@ -224,6 +270,7 @@ Précision de l'extraction champ par champ sur le golden set (ajouter `--llm` po
 | Fichier | Contenu |
 |---|---|
 | `config/sources.yaml` | flux RSS, intervalle de poll, flux des halts |
+| `config/events.yaml` | événements à venir ajoutés à la main (facultatif) |
 | `config/keywords.yaml` | mots-clés déclencheurs, signaux de dilution, bruit exclu (spam des cabinets d'avocats…) |
 | `config/thresholds.yaml` | **tous** les seuils du moteur quant (rampes, fermeté, priced-in, RVOL, liquidité, niveaux) |
 | `config/sector_margins.yaml` | marges supposées par secteur (hypothèse grossière, affichée dans l'alerte) |
@@ -256,16 +303,20 @@ src/catalyst/
   ingest/               RSS, HTML → texte, mots-clés, déduplication, EDGAR (8-K)
   extract/              regex (deterministic), LLM (llm), validateur, évaluation du golden set
   market/               yfinance, fournisseur statique, taux de change, halts, scanner de marché
+  events/               radar d'événements à venir (dates futures, rappels, agenda)
   quant/                ATR, RVOL, mesures pré-annonce, matérialité, priced-in, score A/B/C
   notify/               Discord (verdict + 4 feux, suivi, pré-alerte halt), prompt Grok, mise en forme française
-  analyst/              workflow IA à 3 agents (filtre, chercheur, analyste) ; backends Gemini et Claude ; gateway (limites de débit, retries) ; dossier de données
+  analyst/              workflow IA à 3 agents (filtre, chercheur, analyste) ; backends Claude Code, Gemini et Claude ; gateway (limites de débit, retries) ; dossier de données
   outcomes/             suivi des résultats, rapport
   backtest/             rejeu des seuils
   pipeline.py, cli.py   orchestrateur et ligne de commande
-tests/                  196 tests hors-ligne (+ fixtures/golden)
+tests/                  254 tests hors-ligne (+ fixtures/golden)
 examples/               communiqué et données de marché fictifs pour la démo
 ```
 
 ```bash
 .venv/bin/python -m pytest
 ```
+
+**CI** (`.github/workflows/ci.yml`) : tests importants et `catalyst check-apis`, une seule fois à l'ouverture d'une PR. Les
+commits ajoutés ensuite ne la relancent pas : onglet Actions › CI › « Run workflow » pour la relancer.

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -140,6 +140,34 @@ CREATE TABLE IF NOT EXISTS movers (
     alerted       INTEGER NOT NULL DEFAULT 0,
     UNIQUE(day, symbol)
 );
+
+-- Événements à venir (voir events/radar.py) et messages déjà envoyés pour chacun
+CREATE TABLE IF NOT EXISTS events (
+    id      INTEGER PRIMARY KEY,
+    symbol  TEXT NOT NULL,
+    day     TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    by      INTEGER NOT NULL DEFAULT 0,
+    title   TEXT NOT NULL,
+    quote   TEXT,
+    url     TEXT,
+    source  TEXT,
+    amount_usd REAL,
+    published TEXT,             -- date du document source
+    context TEXT,               -- passage autour de la phrase, lu par l'IA
+    ai      TEXT,               -- avis de l'IA (JSON)
+    level   TEXT,               -- NULL = pas encore jugé, MAJOR = alerte, MINOR = enregistré seulement
+    t_seen  TEXT NOT NULL,
+    UNIQUE(symbol, day, kind)
+);
+CREATE TABLE IF NOT EXISTS event_docs (url TEXT PRIMARY KEY);  -- dépôts SEC déjà lus
+CREATE TABLE IF NOT EXISTS event_notices (
+    event_id  INTEGER NOT NULL REFERENCES events(id),
+    stage     TEXT NOT NULL,
+    channel   TEXT NOT NULL,
+    at        TEXT NOT NULL,
+    PRIMARY KEY (event_id, stage, channel)
+);
 """
 
 
@@ -154,6 +182,10 @@ class Database:
         if self.path != ":memory:":
             self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.executescript(SCHEMA)
+        known = {r["name"] for r in self.conn.execute("PRAGMA table_info(events)")}
+        for column in ("context", "ai"):  # base créée par une version antérieure du radar
+            if column not in known:
+                self.conn.execute(f"ALTER TABLE events ADD COLUMN {column} TEXT")
         self.conn.commit()
 
     def close(self) -> None:
@@ -373,6 +405,49 @@ class Database:
         cols = ", ".join(f"{k} = ?" for k in fields)
         self.conn.execute(f"UPDATE outcomes SET {cols} WHERE id = ?", (*fields.values(), outcome_id))
         self.conn.commit()
+
+    # ------------------------------------------------------- événements à venir
+    def insert_event(
+        self, *, symbol: str, day: str, kind: str, by: bool, title: str, quote: str, url: str | None, source: str, level: str | None,
+        amount_usd: float | None, t_seen: datetime, published: datetime | None = None,
+        context: str | None = None,
+    ) -> int:  # fmt: skip
+        """1 si l'événement est nouveau, 0 si (titre, date, type) est déjà connu."""
+        cur = self.conn.execute(
+            "INSERT OR IGNORE INTO events (symbol, day, kind, by, title, quote, url, source, level, amount_usd, t_seen, published, context) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (symbol, day, kind, int(by), title, quote, url, source, level, amount_usd, iso(t_seen), iso(published), context),
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    def upcoming_events(self, since: date, until: date | None = None) -> list[sqlite3.Row]:
+        return self.query(
+            "SELECT * FROM events WHERE day >= ? AND day <= ? ORDER BY day, symbol",
+            (since.isoformat(), until.isoformat() if until else "9999"),
+        )
+
+    def supersede_events(self, symbol: str, kind: str, new_day: str, published: datetime) -> None:
+        """Date reportée : les dates annoncées dans des documents plus anciens n'alertent plus."""
+        self.conn.execute(
+            "UPDATE events SET level = 'MINOR' WHERE symbol = ? AND kind = ? AND day != ? AND published < ?", (symbol, kind, new_day, iso(published))
+        )
+        self.conn.commit()
+
+    def set_event_level(self, event_id: int, level: str, ai: str | None = None) -> None:
+        self.conn.execute("UPDATE events SET level = ?, ai = COALESCE(?, ai) WHERE id = ?", (level, ai, event_id))
+        self.conn.commit()
+
+    def event_doc_read(self, url: str) -> bool:
+        return bool(self.query("SELECT 1 FROM event_docs WHERE url = ?", (url,)))
+
+    def mark_event_doc(self, url: str) -> None:
+        self._insert("INSERT OR IGNORE INTO event_docs (url) VALUES (?)", (url,))
+
+    def event_stages(self, event_id: int, channel: str) -> set[str]:
+        return {r["stage"] for r in self.query("SELECT stage FROM event_notices WHERE event_id = ? AND channel = ?", (event_id, channel))}
+
+    def mark_event_stage(self, event_id: int, stage: str, channel: str, at: datetime) -> None:
+        self._insert("INSERT OR IGNORE INTO event_notices (event_id, stage, channel, at) VALUES (?,?,?,?)", (event_id, stage, channel, iso(at)))
 
     # ------------------------------------------------------------------ halts
     def mover_seen(self, day: str, symbol: str) -> bool:
