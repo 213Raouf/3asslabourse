@@ -188,6 +188,7 @@ def _read_release(path: Path) -> dict:
 
 async def cmd_inject(cfg: AppConfig, args: argparse.Namespace) -> int:
     """Analyse un communiqué local (test de bout en bout sans attendre le flux)."""
+    cfg.settings.quality.enabled = False  # on veut voir l'alerte, même si le tri de qualité la garderait pour le soir
     from catalyst.models import NewsItem
     from catalyst.textutil import title_hash
 

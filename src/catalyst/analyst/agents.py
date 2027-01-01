@@ -18,11 +18,13 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Any, Literal
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
 from catalyst.analyst.backends import LLMBackend, LLMResult, Source, build_backend, extract_json
+from catalyst.analyst.day_picker import PICKER_SYSTEM, PICKS_SCHEMA, DayPicks, build_picker_prompt
 from catalyst.analyst.dossier import Dossier, Fetcher, gather_dossier, yfinance_fetch
 from catalyst.analyst.event_judge import JUDGE_SYSTEM, VERDICT_SCHEMA, EventVerdict, build_judge_prompt
 from catalyst.analyst.gateway import ErrorKind, Gateway, GatewayError
@@ -31,6 +33,9 @@ from catalyst.extract.deterministic import strip_boilerplate
 from catalyst.models import FLAG_LABELS_FR, Catalyst, MarketFeatures, NewsItem, ScoreResult, Tier
 from catalyst.store.db import Database
 from catalyst.timeutil import iso, utcnow
+
+if TYPE_CHECKING:
+    from catalyst.outcomes.shortlist import Candidate
 
 log = logging.getLogger(__name__)
 
@@ -400,6 +405,18 @@ class AnalystWorkflow:
             "triage", [], system=JUDGE_SYSTEM, user=build_judge_prompt(facts, text), schema=VERDICT_SCHEMA, model_cls=EventVerdict
         )  # fmt: skip
         return staged[0] if staged is not None else None
+
+    # ----------------------------------------------------------------- liste du soir
+    async def pick_day(self, candidates: list[Candidate], maximum: int) -> list[Candidate] | None:
+        """Les titres retenus, dans l'ordre de l'IA, avec ses explications. None = aucun fournisseur n'a répondu."""
+        staged = await self._stage(
+            "analyst", [], system=PICKER_SYSTEM, user=build_picker_prompt(candidates, maximum), schema=PICKS_SCHEMA, model_cls=DayPicks
+        )  # fmt: skip
+        if staged is None:
+            return None
+        left = {c.symbol: c for c in candidates}
+        picks = [(left.pop(p.ticker, None), p) for p in staged[0].choix]  # ticker inventé ou répété : ignoré
+        return [replace(c, why=[p.pourquoi], check=p.a_verifier) for c, p in picks if c is not None][:maximum]
 
     # ----------------------------------------------------------------- test de connexion minimal
     async def self_test(self) -> list[tuple[str, str, bool, str]]:

@@ -78,6 +78,22 @@ Copie `.env.example` en `.env` et renseigne au minimum `DISCORD_WEBHOOK_URL`
 .venv/bin/catalyst run
 ```
 
+## Peu d'alertes, mais bonnes
+
+Le 2 décembre 2026, le bot a fait 27 envois dans la journée, dont 8 messages d'état et des sociétés de 1 à 20 M$. Depuis, tout est toujours
+enregistré, mais seules deux choses arrivent sur Discord (en plus des événements à venir) :
+
+1. **En direct**, 5 par jour au plus : une société d'au moins 50 M$, avec 1 M$ échangé par jour, et une nouvelle de niveau A, ou de niveau B
+   que le **marché confirme** (volume ≥ 3× ou halt, cours qui ne baisse pas) et que l'**IA** n'écarte pas après lecture.
+2. **Le soir à 16 h 15 HE**, un seul message « 📌 À analyser » : 5 titres au plus, du plus au moins intéressant, avec pourquoi, quoi
+   vérifier, la source, le graphique et la recherche X. « Rien d'assez solide » est une réponse normale.
+
+Conséquence voulue : une nouvelle sortie avant l'ouverture attend 6 minutes de séance, et une nouvelle en séance 20 minutes (35 au Canada,
+cours retardés), pour voir si le marché confirme. L'alerte est donc plus sûre, mais plus tardive. Un redémarrage pendant l'attente annule
+l'alerte en direct ; la nouvelle reste candidate à la liste du soir.
+
+Réglages : section `quality` de `config/settings.yaml` (`enabled: false` rétablit l'ancien comportement).
+
 ## Lire une alerte
 
 Chaque alerte commence par un **verdict en une ligne** (🟢 À REGARDER MAINTENANT · 🟠 À SURVEILLER) puis
@@ -114,10 +130,10 @@ Messages envoyés pour une alerte :
 | 1. Alerte | verdict, 4 feux, catalyseur, taille de la nouvelle, prix, plan paper trading |
 | 2. Prompt Grok | vérification sociale sur X (appui long › Copier sur mobile) |
 | 3. **Analyse IA** (1 à 3 min) | un workflow de 3 agents (voir ci-dessous) explique : **le signe, comment l'interpréter, comment ce type de cas est géré par les traders, les pièges, ce qui invaliderait la lecture**. Son avis est affiché à côté du niveau du bot, **il ne le modifie jamais** (le score reste déterministe et rejouable) |
-| 🔁 Suivi | alerte reçue hors séance : nouveau message 6 min après l'ouverture ; alerte pendant un halt : 5 min après la reprise (même en après-marché) |
+| 🔁 Suivi | alerte A reçue hors séance : nouveau message 6 min après l'ouverture ; alerte pendant un halt : 5 min après la reprise (même en après-marché) |
 | ⏸ Pré-alerte halt | halt US « nouvelle en attente » (T1, T2, T12, H10) **ou halt CIRO (Canada)** sur une société < 300 M$ : souvent quelques minutes **avant** le communiqué |
-| 📈 Réaction confirmée | **scanner** : action en forte hausse (≥ 8 %, volume ≥ 2,5× une séance normale, assez de $ échangés) **et** nouvelle lue par le bot (même écartée par le filtre) ou dépôt 8-K à la SEC qui l'explique. Niveau B, profil PROBABLE |
-| ⚠️ Reprise | le bot reprend après ≥ 10 min sans lecture (veille du PC, réseau) : durée du trou |
+| 📈 Réaction confirmée | **scanner** : action en forte hausse (≥ 8 %, volume ≥ 2,5× une séance normale, assez de $ échangés) **et** nouvelle lue par le bot (même écartée par le filtre) ou dépôt 8-K à la SEC qui l'explique. Dans la liste du soir (en direct avec `quality.live_movers: true`) |
+| ⚠️ Reprise | bot arrêté ≥ 10 min (veille du PC, réseau) : indiqué dans le message du soir |
 
 ### 📅 Radar d'événements à venir
 
@@ -140,7 +156,7 @@ séances. D'autres nouvelles peuvent être sorties les mêmes jours : c'est un i
 
 | Message | Quand |
 |---|---|
-| 📅 À venir | dès la découverte, si la date est à 45 jours ou moins (5 nouveautés par jour au plus) |
+| 📅 À venir | dès la découverte, si la date est à 45 jours ou moins (2 nouveautés par jour au plus) |
 | ⏰ Rappel | à J-7 et J-1 |
 | 🗓 Agenda | dimanche à 18 h HE (ou lundi si le bot était éteint) : les 14 prochains jours |
 
@@ -229,7 +245,7 @@ automatique ne mesure que les nouvelles notées, l'audit mesure aussi le reste a
 type de nouvelle. Une famille qui monte souvent alors qu'on l'écarte à chaque fois = trou à corriger ; une famille où
 les hausses sont rares et compensées par les baisses = rejet justifié. À relancer chaque semaine.
 
-Chaque jour de semaine à 16 h 15 HE, `run` envoie aussi un **bilan** sur Discord : nouvelles lues, niveaux, profils,
+Chaque jour de semaine à 16 h 15 HE, `run` envoie la liste « À analyser » et l'état du bot. Avec `quality.enabled: false`, il envoie plutôt un **bilan** détaillé : nouvelles lues, niveaux, profils,
 alertes, ce qui a empêché le niveau B, la plage horaire réellement couverte, les **pauses** du bot (veille du PC), les
 **flux saturés** (communiqués perdus entre deux lectures), les **jours fériés / séances écourtées** (US ≠ Canada) et le
 résultat du **scanner** (fortes hausses avec et sans nouvelle). Pas de bilan un jour de semaine = le bot ne tournait pas
@@ -310,7 +326,7 @@ src/catalyst/
   outcomes/             suivi des résultats, rapport
   backtest/             rejeu des seuils
   pipeline.py, cli.py   orchestrateur et ligne de commande
-tests/                  254 tests hors-ligne (+ fixtures/golden)
+tests/                  267 tests hors-ligne (+ fixtures/golden)
 examples/               communiqué et données de marché fictifs pour la démo
 ```
 

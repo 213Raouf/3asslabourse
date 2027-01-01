@@ -80,6 +80,22 @@ class NotifierConfig(BaseModel):
     gap_notice_minutes: float = 10.0
 
 
+class QualityConfig(BaseModel):
+    """Peu d'alertes, mais bonnes : voir quant/quality.py. `enabled: false` = ancien comportement (tout est envoyé)."""
+
+    enabled: bool = True
+    min_market_cap_usd: float = 50e6
+    min_dollar_volume_usd: float = 1e6  # échangés par jour
+    max_pings_per_day: int = 5  # alertes en direct ; le niveau A passe toujours
+    confirm_after_minutes: float = 20.0  # nouvelle sortie en séance : délai avant de regarder si le marché confirme
+    ai_gate: bool = True  # une alerte B attend l'avis de l'IA, qui peut l'écarter
+    ai_gate_timeout_seconds: float = 420.0  # au-delà, l'alerte part sans avis
+    live_movers: bool = False  # fortes hausses : dans la liste du soir, pas en direct
+    list_size: int = 5
+    list_ai: bool = True  # l'IA choisit la liste du soir (un appel par jour)
+    min_priority: float = 40.0  # sur 100
+
+
 class ScannerRegionConfig(BaseModel):
     min_change_pct: float = 8.0
     min_rvol: float = 2.5  # volume du jour ÷ volume moyen d'une séance entière
@@ -268,6 +284,7 @@ class Settings(BaseModel):
     database_path: str = "data/catalyst.db"
     extractor: ExtractorConfig = Field(default_factory=ExtractorConfig)
     notifier: NotifierConfig = Field(default_factory=NotifierConfig)
+    quality: QualityConfig = Field(default_factory=QualityConfig)
     market: MarketConfig = Field(default_factory=MarketConfig)
     fx: FxConfig = Field(default_factory=FxConfig)
     listing: ListingConfig = Field(default_factory=ListingConfig)

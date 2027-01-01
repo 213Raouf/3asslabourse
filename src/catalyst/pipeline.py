@@ -54,20 +54,26 @@ from catalyst.notify.discord import (
     build_us_halt_message,
 )
 from catalyst.notify.format import fmt_time_et
+from catalyst.notify.shortlist import build_shortlist_message
 from catalyst.outcomes.digest import summarize_day
+from catalyst.outcomes.shortlist import build_shortlist
 from catalyst.outcomes.tracker import OutcomeTracker, outcome_targets
 from catalyst.quant.features import build_features
+from catalyst.quant.quality import hold_reason, is_big_enough
 from catalyst.quant.score import score_event
 from catalyst.store.db import Database
 from catalyst.textutil import title_hash
-from catalyst.timeutil import ET, UTC, iso, market_of, session_state, utcnow
+from catalyst.timeutil import ET, UTC, iso, market_of, parse_iso, session_state, utcnow
 
 if TYPE_CHECKING:
-    from catalyst.analyst.agents import AnalystWorkflow
+    from catalyst.analyst.agents import AnalystWorkflow, WorkflowResult
+    from catalyst.outcomes.digest import DaySummary
 
 log = logging.getLogger(__name__)
 
 RESUME_SETTLE_MINUTES = 5  # après la levée d'un halt, attendre les premières transactions avant le suivi
+HELD_MAX_AGE_HOURS = 96  # nouvelle mise en attente un vendredi soir : mesurée à la prochaine ouverture, même après un long week-end
+LIST_CANDIDATES = 12  # titres soumis à l'IA pour la liste du soir
 _TIER_RANK = {Tier.A: 0, Tier.B: 1, Tier.C: 2}
 
 
@@ -98,6 +104,7 @@ class RecheckItem:
     # Suivi « silencieux » : la nouvelle n'a pas été alertée (ex. rachat annoncé avant l'ouverture : l'écart restant vers
     # le prix offert n'est mesurable qu'une fois le titre échangé). Message seulement si le suivi atteint le niveau minimal.
     silent: bool = False
+    in_session: bool = False  # nouvelle sortie en séance : on regarde après `quality.confirm_after_minutes`
 
 
 class Pipeline:
@@ -146,6 +153,8 @@ class Pipeline:
         self._feed_last_ok: dict[str, datetime] = {}
         self.overflows: list[tuple[str, datetime]] = []  # (flux, heure) : flux saturé, communiqués probablement perdus
         self._last_scan: datetime | None = None
+        self.quality = cfg.settings.quality
+        self._digest_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------ boucle
     async def poll_once(self) -> dict[str, int]:
@@ -226,11 +235,15 @@ class Pipeline:
                 await self.events.tick()
             except Exception:  # le radar d'événements ne doit jamais arrêter la surveillance
                 log.exception("radar d'événements en échec")
-            try:
-                await self.maybe_send_digest()
-            except Exception:  # un bilan raté ne doit jamais arrêter la surveillance
-                log.exception("bilan quotidien en échec")
+            if self._digest_task is None or self._digest_task.done():  # en tâche de fond : l'IA peut prendre quelques minutes
+                self._digest_task = asyncio.create_task(self._digest_safely())
             await asyncio.sleep(max(1.0, interval - (loop.time() - started)))
+
+    async def _digest_safely(self) -> None:
+        try:
+            await self.maybe_send_digest()
+        except Exception:  # un bilan raté ne doit jamais arrêter la surveillance
+            log.exception("bilan quotidien en échec")
 
     async def check_gap(self, now: datetime | None = None) -> float | None:
         """Le bot reprend après une longue pause (veille du PC, réseau coupé) : on le dit, durée comprise."""
@@ -245,7 +258,7 @@ class Pipeline:
         log.warning("reprise après %.0f min sans lecture (veille du PC ?)", gap_min)
         payload = {"from": iso(last), "to": iso(now), "minutes": round(gap_min, 1)}
         ok, err, channel = False, None, "none"
-        if self.notifier is not None:
+        if self.notifier is not None and not self.quality.enabled:  # sinon : seulement dans le message du soir
             ok, err = await self.notifier.send(build_gap_message(last, now))
             channel = self.notifier.channel
         self.db.insert_alert(
@@ -259,6 +272,8 @@ class Pipeline:
         cfg = self.cfg.settings.notifier
         if not cfg.startup_message or self.notifier is None:
             return
+        if self.quality.enabled and self._sent_since("startup", self._day_start(self.clock())):
+            return  # le bot redémarre : un seul message « démarré » par jour suffit
         feeds = sum(1 for f in self.cfg.sources.feeds if f.enabled and f.url)
         messages = build_startup_message(feeds, self.min_tier.value, self.cfg.sources.poll_interval_seconds)
         ok, err = await self.notifier.send(messages)
@@ -277,19 +292,57 @@ class Pipeline:
         if local.weekday() >= 5 or local.hour * 60 + local.minute < cfg.digest_after_minutes_et:
             return False
         day = local.date()
-        day_start = datetime.combine(day, datetime.min.time(), tzinfo=ET).astimezone(UTC)
+        day_start = self._day_start(now)
         if self.db.query("SELECT 1 FROM alerts WHERE kind = 'digest' AND t_alert >= ? LIMIT 1", (iso(day_start),)):
             return False
         summary = summarize_day(self.db, day, b_min_materiality=self.cfg.thresholds.tiers.b_min_materiality)
         errors = sorted(self.poller.last_error)
         overflows = [(feed, at) for feed, at in self.overflows if at >= day_start]
-        messages = build_digest_message(summary, self.started_at, errors, self.min_tier.value, overflows=overflows)
+        if self.quality.enabled:
+            messages = await self._shortlist_messages(summary, now, errors, overflows)
+        else:
+            messages = build_digest_message(summary, self.started_at, errors, self.min_tier.value, overflows=overflows)
         ok, err = await self.notifier.send(messages)
         self.db.insert_alert(
             score_id=None, news_id=None, kind="digest", tier=None, channel=self.notifier.channel, t_alert=now,
             latency_seconds=None, delivered=ok, error=err, payload=messages[0],
         )  # fmt: skip
         return ok
+
+    async def _shortlist_messages(self, summary: DaySummary, now: datetime, errors: list[str], overflows: list[tuple[str, datetime]]) -> list[dict]:
+        """« À analyser » : tout ce qui est arrivé depuis la liste précédente, trié, puis choisi par l'IA si elle répond."""
+        assert self.notifier is not None
+        last = self.db.query(
+            "SELECT MAX(t_alert) t FROM alerts WHERE kind = 'digest' AND delivered = 1 AND channel = ?", (self.notifier.channel,)
+        )[0]["t"]  # fmt: skip
+        since = max(parse_iso(last) or self._day_start(now), now - timedelta(days=4))
+        candidates = build_shortlist(self.db, since, self.fx, self.quality)[:LIST_CANDIDATES]
+        picks = None
+        if candidates and self.quality.list_ai and self.analyst is not None:
+            try:
+                picks = await self.analyst.pick_day(candidates, self.quality.list_size)
+            except Exception:  # sans l'IA, le classement du bot suffit
+                log.exception("choix de l'IA en échec")
+        return build_shortlist_message(
+            candidates[: self.quality.list_size] if picks is None else picks, summary, ai=picks is not None,
+            pings=self._pings_today(now), feeds_in_error=errors, overflows=overflows,
+        )  # fmt: skip
+
+    def _day_start(self, now: datetime) -> datetime:
+        return datetime.combine(now.astimezone(ET).date(), datetime.min.time(), tzinfo=ET).astimezone(UTC)
+
+    def _sent_since(self, kinds: str, since: datetime) -> int:
+        names = kinds.split(",")
+        return self.db.query(
+            f"SELECT COUNT(*) n FROM alerts WHERE kind IN ({','.join('?' * len(names))}) AND delivered = 1 AND channel = ? AND t_alert >= ?",
+            (*names, self.notifier.channel if self.notifier else "none", iso(since)),
+        )[0]["n"]
+
+    def _pings_today(self, now: datetime) -> int:
+        return self._sent_since("catalyst,halt_us,halt_ca,mover", self._day_start(now))
+
+    def _ping_allowed(self) -> bool:
+        return not self.quality.enabled or self._pings_today(self.clock()) < self.quality.max_pings_per_day
 
     # --------------------------------------------------------------- ingestion
     async def process(self, item: NewsItem, fetch_body: bool = True) -> ProcessResult:
@@ -442,7 +495,9 @@ class Pipeline:
             score=score,
             score_id=score_id,
         )
-        if self.notifier is not None and _TIER_RANK[score.tier] <= _TIER_RANK[self.min_tier]:
+        good = _TIER_RANK[score.tier] <= _TIER_RANK[self.min_tier]
+        held = hold_reason(features, score, self.quality) if self.quality.enabled else None
+        if self.notifier is not None and good and held is None:
             result.alerted = await self._alert(item, cat, features, score, score_id)
             if result.alerted and settings.notifier.recheck:
                 halted = features.halt.status == HaltStatus.HALTED
@@ -451,10 +506,14 @@ class Pipeline:
                         news=item, catalyst=cat, catalyst_id=catalyst_id, tier=score.tier,
                         price=features.last_price, was_halted=halted, created=now,
                     )  # fmt: skip
-        elif self.notifier is not None and settings.notifier.recheck and arbitrage_pending(cat, features):
+        elif self.notifier is not None and settings.notifier.recheck and (
+            arbitrage_pending(cat, features)
+            or (good and is_big_enough(features.market_cap_usd, features.adv20_usd, self.quality))  # en attente : le marché confirmera-t-il ?
+        ):  # fmt: skip
             self._rechecks[score_id] = RecheckItem(
                 news=item, catalyst=cat, catalyst_id=catalyst_id, tier=score.tier, price=features.last_price,
                 was_halted=features.halt.status == HaltStatus.HALTED, created=now, silent=True,
+                in_session=features.session_state == "OPEN",
             )  # fmt: skip
         return result
 
@@ -493,10 +552,51 @@ class Pipeline:
         self, item: NewsItem, cat: Catalyst, feat: MarketFeatures, score: ScoreResult, score_id: int
     ) -> bool:
         assert self.notifier is not None
+        wants_analysis = self._wants_analysis(score)
+        if self.quality.enabled and score.tier != Tier.A:
+            if not self._ping_allowed():
+                self._log_held(item, score, score_id, "maximum d'alertes du jour atteint")
+                return False
+            if wants_analysis and self.quality.ai_gate and len(self._background) < self.cfg.settings.analyst.max_pending:
+                self._spawn(self._alert_after_ai(item, cat, feat, score, score_id))
+                return False  # l'alerte partira si l'IA ne l'écarte pas
+        return await self._send_alert(item, cat, feat, score, score_id, wants_analysis)
+
+    def _log_held(self, item: NewsItem, score: ScoreResult, score_id: int, reason: str) -> None:
+        assert self.notifier is not None
+        log.info("alerte retenue (%s) : %s", reason, item.title[:80])
+        self.db.insert_alert(
+            score_id=score_id, news_id=item.db_id, kind="held", tier=score.tier.value, channel=self.notifier.channel, t_alert=self.clock(),
+            latency_seconds=None, delivered=False, error=reason, payload=None,
+        )  # fmt: skip
+
+    async def _alert_after_ai(self, item: NewsItem, cat: Catalyst, feat: MarketFeatures, score: ScoreResult, score_id: int) -> None:
+        """Alerte B : l'IA lit d'abord. Si elle la juge sans intérêt, rien n'est envoyé ; en cas de panne, l'alerte part quand même."""
+        assert self.analyst is not None
+        result: WorkflowResult | None = None
+        try:
+            result = await asyncio.wait_for(self.analyst.analyze(item, cat, feat, score), self.quality.ai_gate_timeout_seconds)
+        except TimeoutError:
+            log.warning("avis de l'IA trop long pour %r : alerte envoyée sans lui", item.title)
+        except Exception:
+            log.exception("avis de l'IA en échec pour %r : alerte envoyée sans lui", item.title)
+        if result is not None and (result.stopped_by_filter or (result.analysis is not None and result.analysis.avis == "IGNORER")):
+            why = result.analysis.avis_raison if result.analysis else (result.triage.raison if result.triage else "")
+            self._log_held(item, score, score_id, f"écartée par l'IA : {why}"[:500])
+            return
+        if not self._ping_allowed():  # d'autres alertes sont parties pendant la lecture
+            self._log_held(item, score, score_id, "maximum d'alertes du jour atteint")
+            return
+        if await self._send_alert(item, cat, feat, score, score_id, wants_analysis=False) and result is not None:
+            await self._post_analysis(item, cat, score, score_id, result)
+
+    async def _send_alert(
+        self, item: NewsItem, cat: Catalyst, feat: MarketFeatures, score: ScoreResult, score_id: int, wants_analysis: bool
+    ) -> bool:
+        assert self.notifier is not None
         t_alert = self.clock()
         origin = item.t_published or item.t_seen
         latency = (t_alert - origin).total_seconds()
-        wants_analysis = self._wants_analysis(score)
         messages = build_alert_messages(
             item, cat, feat, score, latency_seconds=latency, score_id=score_id, analyst_pending=wants_analysis
         )
@@ -543,6 +643,10 @@ class Pipeline:
                 t_alert=self.clock(), latency_seconds=None, delivered=False, error="aucun fournisseur disponible", payload=None,
             )  # fmt: skip
             return
+        await self._post_analysis(item, cat, score, score_id, result)
+
+    async def _post_analysis(self, item: NewsItem, cat: Catalyst, score: ScoreResult, score_id: int, result: WorkflowResult) -> None:
+        assert self.notifier is not None
         if result.analysis is not None:
             messages = build_analysis_message(cat, score, result)
         elif result.triage is not None and result.stopped_by_filter:
@@ -575,6 +679,10 @@ class Pipeline:
             return now - item.resumed_seen_at >= timedelta(minutes=RESUME_SETTLE_MINUTES)
         if state != "OPEN":
             return False
+        if item.in_session:  # cours retardés (Canada, 15 min) : on attend d'autant plus
+            delay = self.cfg.settings.market.delay_for(item.catalyst.listing.yahoo_symbol)
+            if now - item.created < timedelta(minutes=self.quality.confirm_after_minutes + delay):
+                return False
         return minutes is not None and minutes >= cfg.recheck_after_open_minutes
 
     async def run_rechecks(self, now: datetime | None = None) -> int:
@@ -582,7 +690,7 @@ class Pipeline:
         max_age = timedelta(hours=self.cfg.settings.notifier.recheck_max_age_hours)
         done = 0
         for score_id, item in list(self._rechecks.items()):
-            if now - item.created > max_age:
+            if now - item.created > (timedelta(hours=HELD_MAX_AGE_HOURS) if item.silent and self.quality.enabled else max_age):
                 self._rechecks.pop(score_id, None)
                 continue
             if not self._recheck_due(item, now):
@@ -606,9 +714,10 @@ class Pipeline:
             return
         if item.silent:
             # Pas d'alerte à la publication : on n'écrit que si le suivi atteint le niveau minimal (ex. arbitrage mesurable)
-            if _TIER_RANK[score.tier] <= _TIER_RANK[self.min_tier]:
+            held = hold_reason(feat, score, self.quality) if self.quality.enabled else None
+            if _TIER_RANK[score.tier] <= _TIER_RANK[self.min_tier] and held is None:
                 await self._alert(item.news, cat, feat, score, score_id)
-                log.info("suivi silencieux %s : niveau %s atteint, alerte envoyée", cat.listing.yahoo_symbol, score.tier.value)
+                log.info("suivi silencieux %s : niveau %s atteint, alerte transmise", cat.listing.yahoo_symbol, score.tier.value)
             return
         messages = build_alert_messages(
             item.news, cat, feat, score, latency_seconds=None, score_id=score_id, followup_of=(item.tier, item.price)
@@ -643,6 +752,8 @@ class Pipeline:
             return
         daily = md.daily_bars()[-20:]
         adv_usd = (sum(b.v * b.c for b in daily) / len(daily)) * (rate or 1) if daily else None
+        if self.quality.enabled and not (is_big_enough(mcap_usd, adv_usd, self.quality) and self._ping_allowed()):
+            return
         messages = build_us_halt_message(yahoo, None, fmt_time_et(at), mcap_usd, md.last_price, adv_usd, regulator="CIRO")
         ok, err = await self.notifier.send(messages)
         self.db.insert_alert(
@@ -698,7 +809,8 @@ class Pipeline:
                 already = news is not None and self.db.query(
                     "SELECT 1 FROM alerts WHERE news_id = ? AND kind = 'catalyst' AND delivered = 1 LIMIT 1", (news["id"],)
                 )
-                if (news is not None or filing is not None) and not already and alerted < cfg.max_alerts_per_day and self.notifier:
+                live = self.quality.live_movers and self._ping_allowed() if self.quality.enabled else True
+                if live and (news is not None or filing is not None) and not already and alerted < cfg.max_alerts_per_day and self.notifier:
                     messages = build_mover_message(
                         mover, news, filing, status_label=self._news_status_label(news),
                         name_ok=news is None or name_matches(mover, news["title"]),
@@ -753,6 +865,8 @@ class Pipeline:
                 continue
             daily = md.daily_bars()[-20:]
             adv_usd = (sum(b.v * b.c for b in daily) / len(daily)) * (rate or 1) if daily else None
+            if self.quality.enabled and not (is_big_enough(mcap_usd, adv_usd, self.quality) and self._ping_allowed()):
+                continue
             messages = build_us_halt_message(symbol, info.reason, fmt_time_et(info.since), mcap_usd, md.last_price, adv_usd)
             ok, err = await self.notifier.send(messages)
             self.db.insert_alert(

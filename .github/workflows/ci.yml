@@ -26,7 +26,7 @@ jobs:
       - name: Tests importants (alertes, événements, lecture des nouvelles, calculs)
         run: >
           python -m pytest -q -k "not anthropic"
-          tests/test_pipeline.py tests/test_events.py tests/test_ingest.py
+          tests/test_pipeline.py tests/test_quality.py tests/test_events.py tests/test_ingest.py
           tests/test_halts_notify.py tests/test_quant.py tests/test_extract.py
       - name: Les API existent encore
         if: ${{ !cancelled() }}
