@@ -132,7 +132,7 @@ async def cmd_events(cfg: AppConfig, args: argparse.Namespace) -> int:
 
     db = Database(args.db or cfg.settings.database_path)
     async with _http(cfg) as http:
-        args.no_llm = args.no_ai = True
+        args.no_llm = True
         pipeline = _build_pipeline(cfg, db, http, args)
         sent = await pipeline.events.tick(force=True)
     everything = db.upcoming_events(et_date(utcnow()))
@@ -318,6 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("events", help="événements à venir : met à jour, envoie les alertes dues, affiche l'agenda")
     p.add_argument("--dry-run", action="store_true", help="messages dans la console au lieu de Discord")
     p.add_argument("--market-json", help="données de marché statiques (mode hors-ligne)")
+    p.add_argument("--no-ai", action="store_true", help="contrats sans montant jugés d'après l'historique seulement")
     p.add_argument("--all", action="store_true", help="affiche aussi les événements jugés mineurs")
 
     sub.add_parser("check-apis", help="vérifie que chaque source existe encore (échec = disparue, avertissement = bloquée ou en panne)")

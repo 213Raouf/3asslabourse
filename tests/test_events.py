@@ -5,9 +5,11 @@ from datetime import date, datetime, timedelta
 import httpx
 import pytest
 
+from catalyst.analyst.event_judge import EventVerdict
 from catalyst.config import EventsFile, ManualEvent
 from catalyst.events.extract import EventKind, extract_events
-from catalyst.events.major import is_major
+from catalyst.events.history import PastContract, measure, parse_news, short_name, summarize
+from catalyst.events.major import is_major, major_from_history
 from catalyst.ingest.edgar import parse_search
 from catalyst.market.fx import FxRates
 from catalyst.market.static import StaticProvider
@@ -247,3 +249,69 @@ async def test_postponed_date_replaces_the_old_one(setup):
     await pipe.events.tick(force=True)
     assert [r["level"] for r in pipe.db.upcoming_events(TODAY)][0] == "MINOR"
     assert all("5 janvier" not in m["embeds"][0]["description"] for m in rec.sent if m.get("embeds"))
+
+
+# --------------------------------------------------------------------------- contrats sans montant
+def _rss(*items):  # noqa: ANN002, ANN202
+    body = "".join(f"<item><title>{t}</title><link>https://n.test/{i}</link><pubDate>{d} 08:00:00 GMT</pubDate></item>" for i, (d, t) in enumerate(items))
+    return f'<?xml version="1.0"?><rss version="2.0"><channel>{body}</channel></rss>'
+
+
+def test_contract_news_keeps_real_announcements_once():
+    found = parse_news(_rss(
+        ("Tue, 10 Nov 2026", "BlackSky Wins Seven-Figure Contract With New Ministry of Defense - Business Wire"),
+        ("Wed, 11 Nov 2026", "BlackSky Secures Defense Imagery Contract - The Defense Post"),  # reprise
+        ("Mon, 05 Oct 2026", "BlackSky Reports Results, Contract Backlog Grows - Yahoo Finance"),
+        ("Mon, 07 Sep 2026", "Why BlackSky Stock Jumped After Contract Wins - Barron's"),
+        ("Mon, 03 Aug 2026", "Air Force awards contract to several firms including BlackSky - Site"),
+        ("Mon, 06 Jul 2026", "BlackSky Selected by NASA for Imagery - BlackSky"),
+    ), "blacksky")  # fmt: skip
+    assert [(c.day, c.title) for c in found] == [
+        ("2026-11-10", "BlackSky Wins Seven-Figure Contract With New Ministry of Defense"), ("2026-07-06", "BlackSky Selected by NASA for Imagery"),
+    ]  # fmt: skip
+    assert short_name("BlackSky Technology Inc.") == "blacksky"
+
+
+def test_reaction_runs_from_the_day_before_to_the_day_after():
+    bars = _bars([10.0] * 10 + [12.0] + [9.0] * 10)  # index 10 = 10 sept. 2026 à New York
+    c = PastContract("2026-09-09", "x", "")
+    measure(c, bars)
+    assert c.reaction == pytest.approx(0.2) and c.after_5d == pytest.approx(-0.25)
+    recent = PastContract("2026-09-21", "x", "")  # pas encore de séance après
+    measure(recent, bars)
+    assert recent.reaction is None and summarize([c, recent]).measured == 1
+
+
+NO_AMOUNT = "Fermi Inc. (NASDAQ: FRMI) expects to sign the supply agreement with Globex by January 6, 2027."
+
+
+class FakeAnalyst:
+    def __init__(self, importance):  # noqa: ANN001
+        self.importance, self.calls = importance, []
+
+    async def judge_event(self, facts, text):  # noqa: ANN001, ANN201
+        self.calls.append((facts, text))
+        return self.importance and EventVerdict(importance=self.importance, sens="hausse", contrepartie="Globex", raison="Premier gros client.")
+
+
+@pytest.mark.parametrize("importance, sent", [("majeure", 1), ("moyenne", 0), (None, 0)])
+async def test_ai_decides_when_no_amount(setup, importance, sent):
+    pipe, _, rec = setup
+    pipe.events.watchlist, pipe.events.analyst = set(), FakeAnalyst(importance)
+    pipe.events.provider._data["FRMI"].daily = [(*r[:5], 5e6) for r in pipe.events.provider._data["FRMI"].daily]
+    pipe.events.register(news("Fermi", NO_AMOUNT, published=PUB, t_seen=PUB))
+    assert await pipe.events.tick(force=True) == sent
+    await pipe.events.tick(force=True)
+    ((facts, text),) = pipe.events.analyst.calls  # un seul appel, même après un 2e passage
+    assert facts["ticker"] == "FRMI" and "Globex" in text
+    level = pipe.db.upcoming_events(TODAY)[0]["level"]
+    assert level == {"majeure": "MAJOR", "moyenne": "MINOR", None: None}[importance]  # panne d'IA : à rejuger, pas écarté
+    if sent:
+        assert any("Avis de l'IA" in f["name"] and "Globex" in f["value"] for f in rec.sent[0]["embeds"][0]["fields"])
+
+
+@pytest.mark.parametrize("move, expected", [(0.10, True), (0.05, False)])
+def test_without_ai_past_reactions_decide(cfg, move, expected):
+    history = summarize([PastContract(f"2026-0{i}-01", "x", "", reaction=r) for i, r in enumerate((move, -move, move), 1)])
+    assert major_from_history(history, 0.05, cfg.settings.events) is expected
+    assert major_from_history(summarize(history.contracts[:2]), 0.05, cfg.settings.events) is False  # trop peu d'annonces

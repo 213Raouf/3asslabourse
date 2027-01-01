@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import httpx
 
 from catalyst.config import AppConfig, FeedConfig
+from catalyst.events.history import NEWS_URL
 from catalyst.ingest.edgar import TICKERS_URL, sec_user_agent
 from catalyst.ingest.rss import FeedPoller, parse_feed
 
@@ -72,6 +73,7 @@ async def check_apis(cfg: AppConfig, http: httpx.AsyncClient) -> list[ApiStatus]
     checks = [_check_feed(poller, f) for f in cfg.sources.feeds if f.enabled and f.url]
     if cfg.sources.halts.enabled and cfg.sources.halts.nasdaq_rss:
         checks.append(_check_halts(http, cfg.sources.halts.nasdaq_rss))
+    checks.append(_check_feed(poller, FeedConfig(name="google_actualites", url=f"{NEWS_URL}?q=Apple+contract&hl=en-US&gl=US&ceid=US:en")))
     checks += [
         _check_json(http, "sec_tickers", TICKERS_URL, None, sec),
         _check_json(http, "sec_recherche", SEC_SEARCH_URL, "hits", sec),

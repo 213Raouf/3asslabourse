@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import date
 from urllib.parse import urlsplit
 
+from catalyst.analyst.event_judge import EventVerdict
 from catalyst.events.extract import EventKind
+from catalyst.events.history import ContractHistory
 from catalyst.models import MarketData
 from catalyst.notify.discord import _field, _fit_embed, _trim
 from catalyst.notify.format import fmt_money, fmt_pct, fmt_price, fr_number, source_label
@@ -55,7 +57,30 @@ def _trend_lines(t: Trend, md: MarketData) -> list[str]:
     return lines + [f"⚠ {n}" for n in t.notes]
 
 
-def build_event_message(event: dict, days_left: int, trend: Trend, md: MarketData, *, reminder: bool) -> list[dict]:
+def _ai_lines(ai: EventVerdict) -> list[str]:
+    sense = {"hausse": "plutôt à la hausse si ça se réalise", "baisse": "plutôt à la baisse si ça se réalise", "incertain": "sens incertain"}[ai.sens]
+    return [f"Importance **{ai.importance}**, {sense}", f"Avec : {_trim(ai.contrepartie, 120)}", _trim(ai.raison, 500)]
+
+
+def _history_lines(h: ContractHistory, trend: Trend) -> list[str]:
+    if not h.contracts:
+        return ["Aucune annonce de contrat trouvée dans la presse depuis un an."]
+    lines = []
+    if h.measured:
+        normal = f" (un jour normal : ± {fmt_pct(trend.daily_move, signed=False)})" if trend.daily_move else ""
+        lines.append(f"**{h.measured} annonce(s)** : hausse {h.ups} fois sur {h.measured}, réaction médiane {fmt_pct(h.median_reaction)}{normal}")
+    for c in h.contracts[:4]:
+        d = date.fromisoformat(c.day)
+        move = fmt_pct(c.reaction) if c.reaction is not None else "réaction pas encore mesurable"
+        then = f", puis {fmt_pct(c.after_5d)} en 5 séances" if c.after_5d is not None else ""
+        lines.append(f"· {d.day} {_MONTHS[d.month - 1]} : {move}{then} — {_trim(c.title, 85)}")
+    return lines
+
+
+def build_event_message(
+    event: dict, days_left: int, trend: Trend, md: MarketData, *, reminder: bool, history: ContractHistory | None = None,
+    ai: EventVerdict | None = None,
+) -> list[dict]:
     kind, day, symbol = event["kind"], date.fromisoformat(event["day"]), event["symbol"]
     good, bad = SCENARIOS.get(kind, SCENARIOS["DEADLINE"])
     when = f"{'au plus tard ' if event['by'] else ''}{fmt_day(day)} ({_when(days_left)})"
@@ -82,6 +107,8 @@ def build_event_message(event: dict, days_left: int, trend: Trend, md: MarketDat
         "fields": [
             _field("La nouvelle", [f"**{_trim(event['title'], 200)}**", f"« {_trim(event['quote'], 550)} »" if event["quote"] else "", f"Source : {link}"]),
             _field("Tendance du titre", _trend_lines(trend, md)),
+            *([_field("🤖 Avis de l'IA (contrat sans montant)", _ai_lines(ai))] if ai else []),
+            *([_field("Ses contrats passés et l'action", _history_lines(history, trend))] if history is not None else []),
             _field("Les deux scénarios", [f"🟢 Hausse si : {good}", f"🔴 Baisse si : {bad}"]),
             _field("Trader ou éviter ?", [
                 f"Pour éviter : ne pas avoir de position ouverte à cette date.{early}",

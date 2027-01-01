@@ -61,6 +61,9 @@ events:
   min_amount_to_cap: 0.05           # contrat / échéance : montant ≥ 5 % de la valeur de la société…
   min_amount_usd: 1000000000        # … ou ≥ 1 G$
   regulatory_max_cap_usd: 20000000000   # décision FDA et autres : société de 20 G$ ou moins
+  # Contrat sans montant : l'IA (Gemini ou Claude, réglés dans `analyst`) dit s'il est majeur, avec l'historique de la société
+  ai_judge: true
+  ai_max_per_day: 10
   market_scan: true                 # 8-K de toutes les sociétés américaines, toutes les heures
   weekly_agenda: true
   sec_enabled: true                 # User-Agent : SEC_USER_AGENT dans .env

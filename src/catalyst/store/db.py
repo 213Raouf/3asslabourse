@@ -154,6 +154,8 @@ CREATE TABLE IF NOT EXISTS events (
     source  TEXT,
     amount_usd REAL,
     published TEXT,             -- date du document source
+    context TEXT,               -- passage autour de la phrase, lu par l'IA
+    ai      TEXT,               -- avis de l'IA (JSON)
     level   TEXT,               -- NULL = pas encore jugé, MAJOR = alerte, MINOR = enregistré seulement
     t_seen  TEXT NOT NULL,
     UNIQUE(symbol, day, kind)
@@ -180,6 +182,10 @@ class Database:
         if self.path != ":memory:":
             self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.executescript(SCHEMA)
+        known = {r["name"] for r in self.conn.execute("PRAGMA table_info(events)")}
+        for column in ("context", "ai"):  # base créée par une version antérieure du radar
+            if column not in known:
+                self.conn.execute(f"ALTER TABLE events ADD COLUMN {column} TEXT")
         self.conn.commit()
 
     def close(self) -> None:
@@ -404,11 +410,12 @@ class Database:
     def insert_event(
         self, *, symbol: str, day: str, kind: str, by: bool, title: str, quote: str, url: str | None, source: str, level: str | None,
         amount_usd: float | None, t_seen: datetime, published: datetime | None = None,
+        context: str | None = None,
     ) -> int:  # fmt: skip
         """1 si l'événement est nouveau, 0 si (titre, date, type) est déjà connu."""
         cur = self.conn.execute(
-            "INSERT OR IGNORE INTO events (symbol, day, kind, by, title, quote, url, source, level, amount_usd, t_seen, published) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (symbol, day, kind, int(by), title, quote, url, source, level, amount_usd, iso(t_seen), iso(published)),
+            "INSERT OR IGNORE INTO events (symbol, day, kind, by, title, quote, url, source, level, amount_usd, t_seen, published, context) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (symbol, day, kind, int(by), title, quote, url, source, level, amount_usd, iso(t_seen), iso(published), context),
         )
         self.conn.commit()
         return cur.rowcount
@@ -426,8 +433,8 @@ class Database:
         )
         self.conn.commit()
 
-    def set_event_level(self, event_id: int, level: str) -> None:
-        self.conn.execute("UPDATE events SET level = ? WHERE id = ?", (level, event_id))
+    def set_event_level(self, event_id: int, level: str, ai: str | None = None) -> None:
+        self.conn.execute("UPDATE events SET level = ?, ai = COALESCE(?, ai) WHERE id = ?", (level, ai, event_id))
         self.conn.commit()
 
     def event_doc_read(self, url: str) -> bool:

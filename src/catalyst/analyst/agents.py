@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from catalyst.analyst.backends import LLMBackend, LLMResult, Source, build_backend, extract_json
 from catalyst.analyst.dossier import Dossier, Fetcher, gather_dossier, yfinance_fetch
+from catalyst.analyst.event_judge import JUDGE_SYSTEM, VERDICT_SCHEMA, EventVerdict, build_judge_prompt
 from catalyst.analyst.gateway import ErrorKind, Gateway, GatewayError
 from catalyst.config import AnalystConfig
 from catalyst.extract.deterministic import strip_boilerplate
@@ -391,6 +392,14 @@ class AnalystWorkflow:
             return out if out.triage is not None else None
         out.analysis = staged[0]
         return out
+
+    # ----------------------------------------------------------------- événement à venir sans montant
+    async def judge_event(self, facts: dict[str, Any], text: str) -> EventVerdict | None:
+        """None = aucun fournisseur n'a répondu (quota, panne) : à redemander plus tard."""
+        staged = await self._stage(
+            "triage", [], system=JUDGE_SYSTEM, user=build_judge_prompt(facts, text), schema=VERDICT_SCHEMA, model_cls=EventVerdict
+        )  # fmt: skip
+        return staged[0] if staged is not None else None
 
     # ----------------------------------------------------------------- test de connexion minimal
     async def self_test(self) -> list[tuple[str, str, bool, str]]:

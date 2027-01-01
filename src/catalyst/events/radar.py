@@ -11,13 +11,16 @@ import logging
 import re
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
+from typing import TYPE_CHECKING
 from urllib.parse import urljoin
 
 import httpx
 
+from catalyst.analyst.event_judge import EventVerdict
 from catalyst.config import AppConfig
 from catalyst.events.extract import EventKind, extract_events
-from catalyst.events.major import is_major
+from catalyst.events.history import ContractHistory, fetch_contracts, measure, short_name, summarize
+from catalyst.events.major import is_major, is_tradable, major_from_history, needs_judgement
 from catalyst.extract.deterministic import choose_listing, parse
 from catalyst.ingest.edgar import EdgarClient, SearchHit
 from catalyst.ingest.html import html_to_text
@@ -26,10 +29,13 @@ from catalyst.market.fx import FxRates
 from catalyst.models import MarketData, NewsItem
 from catalyst.notify.discord import Notifier
 from catalyst.notify.events import build_agenda_message, build_event_message
-from catalyst.quant.trend import compute_trend
+from catalyst.quant.trend import Trend, compute_trend
 from catalyst.store.db import Database
 from catalyst.textutil import fold
 from catalyst.timeutil import ET, UTC, et_date, iso
+
+if TYPE_CHECKING:
+    from catalyst.analyst.agents import AnalystWorkflow
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +71,13 @@ def headline(text: str) -> str | None:
     return next((x for x in lines if 30 <= len(x) <= 250 and not _JUNK_TITLE_RE.search(x)), None)
 
 
+def _around(text: str, quote: str, width: int = 5000) -> str:
+    """Passage de `width` caractères centré sur la phrase : ce que l'IA lira."""
+    at = text.find(quote.strip("…")[:80])
+    start = max(0, at - width // 2) if at > 0 else 0
+    return text[start : start + width]
+
+
 def hints_at_event(item: NewsItem) -> bool:
     return bool(_HINT_RE.search(fold(f"{item.title}\n{item.summary}")))
 
@@ -72,17 +85,19 @@ def hints_at_event(item: NewsItem) -> bool:
 class EventRadar:
     def __init__(
         self, cfg: AppConfig, db: Database, *, provider: MarketDataProvider, fx: FxRates, notifier: Notifier | None,
-        http: httpx.AsyncClient, edgar: EdgarClient, clock: Callable[[], datetime],
+        http: httpx.AsyncClient, edgar: EdgarClient, clock: Callable[[], datetime], analyst: AnalystWorkflow | None = None,
     ):  # fmt: skip
         self.cfg, self.settings = cfg, cfg.settings.events
         self.db, self.provider, self.fx, self.notifier = db, provider, fx, notifier
-        self.http, self.edgar, self.clock = http, edgar, clock
+        self.http, self.edgar, self.clock, self.analyst = http, edgar, clock, analyst
         self.watchlist = {s.upper() for s in cfg.events.watchlist}
         self._last_tick: datetime | None = None
         self._last_sec: datetime | None = None
         self._last_market: datetime | None = None
         self._market_until: date | None = None
-        self._collecting: asyncio.Task | None = None
+        self._working: asyncio.Task | None = None
+        self._histories: dict[str, tuple[datetime, ContractHistory | None]] = {}
+        self._ai_calls: list[datetime] = []
         self._retry_at: dict[int, datetime] = {}
 
     # ------------------------------------------------------------- collecte
@@ -101,7 +116,7 @@ class EventRadar:
                 symbol=symbol, day=ev.day.isoformat(), kind=ev.kind.value, by=ev.by, title=item.title, quote=ev.quote, url=item.url,
                 source=item.source, level="MAJOR" if symbol in self.watchlist else None,
                 amount_usd=None if ev.kind is EventKind.REGULATORY else self._amount_usd(item, ev.quote, symbol),
-                t_seen=self.clock(), published=item.t_published,
+                t_seen=self.clock(), published=item.t_published, context=_around(item.text, ev.quote),
             )
             for ev in found
         )  # fmt: skip
@@ -203,16 +218,23 @@ class EventRadar:
             return 0
         self._last_tick = now
         self.load_manual()
-        # En tâche de fond : le premier passage lit des centaines de documents, la surveillance des nouvelles ne doit pas attendre.
-        if self.settings.sec_enabled and (self._collecting is None or self._collecting.done()):
-            self._collecting = asyncio.create_task(self._collect(now))
-        if force and self._collecting is not None:
-            await self._collecting
-        if self.notifier is None:
+        # En tâche de fond : lire la SEC et interroger l'IA prend des minutes, la surveillance des nouvelles ne doit pas attendre.
+        if self._working is None or self._working.done():
+            self._working = asyncio.create_task(self._work(now))
+        return await self._working if force else 0
+
+    async def _work(self, now: datetime) -> int:
+        try:
+            if self.settings.sec_enabled:
+                await self._collect(now)
+            if self.notifier is None:
+                return 0
+            sent = await self._send_due(now)
+            await self._maybe_agenda(now)
+            return sent
+        except Exception:  # noqa: BLE001 — tâche de fond : sans ceci, l'erreur serait muette
+            log.exception("radar d'événements en échec")
             return 0
-        sent = await self._send_due(now)
-        await self._maybe_agenda(now)
-        return sent
 
     async def _collect(self, now: datetime) -> None:
         try:
@@ -259,16 +281,21 @@ class EventRadar:
                     log.warning("tendance de %s indisponible : %r", symbol, exc)
                     markets[symbol] = MarketData(symbol=symbol, provider="none", fetched_at=now)
             md = markets[symbol]
+            trend = compute_trend(md.daily_bars())
+            ai: EventVerdict | None = EventVerdict.model_validate_json(row["ai"]) if row["ai"] else None
             if row["level"] is None:
-                verdict = is_major(row["kind"], row["quote"] or "", row["amount_usd"], md, self._rate(symbol, md), self.settings)
+                if needs_judgement(row["kind"], row["amount_usd"]):
+                    verdict, ai = await self._judge(dict(row), md, trend)
+                else:
+                    verdict = is_major(row["kind"], row["quote"] or "", row["amount_usd"], md, self._rate(symbol, md), self.settings)
                 if verdict is None:  # cours indisponibles : on rejuge plus tard
                     self._retry_at[row["id"]] = now + timedelta(hours=6)
                     continue
-                self.db.set_event_level(row["id"], "MAJOR" if verdict else "MINOR")
+                self.db.set_event_level(row["id"], "MAJOR" if verdict else "MINOR", ai.model_dump_json() if ai else None)
                 if not verdict:
                     continue
-            trend = compute_trend(md.daily_bars())
-            messages = build_event_message(dict(row), days_left, trend, md, reminder=bool(done))
+            history = await self.history(symbol, md) if row["kind"] in ("CONTRACT", "DEADLINE") else None
+            messages = build_event_message(dict(row), days_left, trend, md, reminder=bool(done), history=history, ai=ai)
             ok, err = await self.notifier.send(messages)
             self.db.insert_alert(
                 score_id=None, news_id=None, kind="event", tier="REMINDER" if done else "NEW", channel=channel, t_alert=now, latency_seconds=None,
@@ -279,6 +306,51 @@ class EventRadar:
                 sent += 1
                 new_today += not done
         return sent
+
+    # ------------------------------------------------------------- contrats sans montant
+    async def _judge(self, row: dict, md: MarketData, trend: Trend) -> tuple[bool | None, EventVerdict | None]:
+        tradable = is_tradable(md, self._rate(row["symbol"], md), self.settings)
+        if not tradable:  # inutile de dépenser un appel d'IA pour une société trop petite
+            return tradable, None
+        history = await self.history(row["symbol"], md)
+        if self.analyst is None or not self.settings.ai_judge:
+            return row["kind"] == "CONTRACT" and major_from_history(history, trend.daily_move, self.settings), None
+        now = self.clock()
+        self._ai_calls = [t for t in self._ai_calls if now - t < timedelta(hours=24)]
+        if len(self._ai_calls) >= self.settings.ai_max_per_day:
+            return None, None
+        self._ai_calls.append(now)
+        facts = {
+            "ticker": row["symbol"], "societe": md.long_name, "secteur": md.sector, "capitalisation": md.market_cap, "devise": md.quote_currency,
+            "revenus_12_mois": md.revenue_ttm, "date_evenement": row["day"], "au_plus_tard": bool(row["by"]), "titre": row["title"],
+            "phrase": row["quote"], "mouvement_quotidien_normal": trend.daily_move,
+            "contrats_passes": history.as_dict() if history else "historique indisponible",
+        }  # fmt: skip
+        verdict = await self.analyst.judge_event(facts, row["context"] or row["quote"] or "")
+        return (None if verdict is None else verdict.importance == "majeure"), verdict
+
+    async def history(self, symbol: str, md: MarketData) -> ContractHistory | None:
+        """Contrats annoncés depuis un an dans la presse, avec la réaction de l'action. None = source en panne."""
+        now = self.clock()
+        cached = self._histories.get(symbol)
+        if cached and now - cached[0] < timedelta(hours=24):
+            return cached[1]
+        try:
+            history = await self._read_history(symbol, md)
+        except Exception as exc:  # noqa: BLE001 — l'historique est un complément
+            log.warning("contrats passés de %s indisponibles : %r", symbol, exc)
+            history = None
+        self._histories[symbol] = (now, history)
+        return history
+
+    async def _read_history(self, symbol: str, md: MarketData) -> ContractHistory | None:
+        name = short_name(md.long_name)
+        if name is None:
+            return None
+        contracts = (await fetch_contracts(self.http, symbol.split(".")[0], name))[: self.settings.history_contracts]
+        for c in contracts:
+            measure(c, md.daily_bars())
+        return summarize(contracts)
 
     def _rate(self, symbol: str, md: MarketData) -> float | None:
         return self.fx.to_usd(md.quote_currency or ("CAD" if "." in symbol else "USD"))[0]

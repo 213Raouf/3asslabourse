@@ -124,6 +124,12 @@ class EventsConfig(BaseModel):
     sec_enabled: bool = True
     sec_interval_hours: float = 6.0
     sec_lookback_days: int = 60
+    # Contrat ou condition SANS montant : avis de l'IA (fournisseurs de `analyst`) ; sans IA, réaction aux contrats passés
+    ai_judge: bool = True
+    ai_max_per_day: int = 10
+    history_contracts: int = 8  # contrats passés retrouvés et mesurés, sur un an
+    history_min_measured: int = 3
+    history_min_move_ratio: float = 1.5  # sans IA : réaction médiane ≥ 1,5 × le mouvement quotidien normal = majeur
     market_scan: bool = True  # recherche plein texte dans les 8-K de TOUTES les sociétés américaines
     market_scan_hours: float = 1.0
     market_lookback_days: int = 21  # premier passage

@@ -129,7 +129,14 @@ Tout est enregistré, mais seuls les événements **majeurs** alertent (`events/
 
 - société d'au moins 300 M$, avec au moins 5 M$ échangés par jour ;
 - et soit une décision réglementaire datée (FDA…) pour une société de 20 G$ ou moins ;
-- soit un contrat, une audience ou une date limite dont le montant pèse au moins 5 % de la société, ou 1 G$.
+- soit un contrat, une audience ou une date limite dont le montant pèse au moins 5 % de la société, ou 1 G$ ;
+- soit un contrat ou une condition **sans montant** que l'IA juge majeur (10 avis par jour au plus, un seul appel au modèle
+  léger par événement ; fournisseurs de la section `analyst`, donc gratuit avec Gemini). Sans clé d'IA, le bot se sert des
+  contrats passés : majeur si l'action y a bougé d'au moins 1,5 fois un jour normal (médiane sur 3 annonces ou plus).
+
+Pour un contrat ou une date limite, l'alerte montre aussi les **contrats passés** de la société (titres de Google
+Actualités sur un an, États-Unis et Canada) et la réaction de l'action, de la veille de l'annonce au lendemain, puis sur 5
+séances. D'autres nouvelles peuvent être sorties les mêmes jours : c'est un indice, pas une preuve.
 
 | Message | Quand |
 |---|---|
@@ -146,7 +153,7 @@ faire pour éviter l'événement. **Le bot connaît la date, pas le résultat.**
 
 `--all` affiche aussi les événements mineurs. Le premier passage lit environ 200 documents SEC (2 minutes).
 
-Limites : un contrat sans montant écrit près de la date n'est pas jugé majeur. Les dépôts canadiens (SEDAR+) ne sont pas
+Limites : les dépôts canadiens (SEDAR+) ne sont pas
 lus, seulement les communiqués. Une réunion annoncée seulement dans un journal local s'ajoute à la main dans
 `config/events.yaml`.
 
@@ -295,7 +302,7 @@ src/catalyst/
   outcomes/             suivi des résultats, rapport
   backtest/             rejeu des seuils
   pipeline.py, cli.py   orchestrateur et ligne de commande
-tests/                  236 tests hors-ligne (+ fixtures/golden)
+tests/                  243 tests hors-ligne (+ fixtures/golden)
 examples/               communiqué et données de marché fictifs pour la démo
 ```
 

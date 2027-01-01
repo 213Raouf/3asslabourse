@@ -139,7 +139,8 @@ class Pipeline:
         self.started_at = clock()
         self.edgar = EdgarClient(http, cfg.sources.user_agent)
         self.events = EventRadar(
-            cfg, db, provider=provider, fx=fx, notifier=notifier, http=http, edgar=self.edgar, clock=clock
+            cfg, db, provider=provider, fx=fx, notifier=notifier, http=http, edgar=self.edgar, clock=clock,
+            analyst=analyst,
         )
         self._last_cycle_at: datetime | None = None
         self._feed_last_ok: dict[str, datetime] = {}
