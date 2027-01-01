@@ -10,15 +10,16 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from urllib.parse import urljoin
 
 import httpx
 
 from catalyst.config import AppConfig
-from catalyst.events.extract import MAJOR_KINDS, EventKind, extract_events
-from catalyst.extract.deterministic import choose_listing, find_listing_groups
-from catalyst.ingest.edgar import EdgarClient
+from catalyst.events.extract import EventKind, extract_events
+from catalyst.events.major import is_major
+from catalyst.extract.deterministic import choose_listing, parse
+from catalyst.ingest.edgar import EdgarClient, SearchHit
 from catalyst.ingest.html import html_to_text
 from catalyst.market.base import MarketDataProvider
 from catalyst.market.fx import FxRates
@@ -41,6 +42,29 @@ _DOC_LINK_RE = re.compile(r'href="([^"]*/Archives/edgar/data/[^"]+\.html?)"', re
 SEC_CHARS = 80_000
 
 
+REGULATORY_PHRASES = ("target action date", "PDUFA", "advisory committee meeting")
+_MOVED_RE = re.compile(r"\bnow\b|\bnew\b|extend|revised|postpone|delay")
+_EX_PREFIX_RE = re.compile(r"^EX-\S+\s+\d+\s+\S+\.html?\s+(?:EX-\S+\s+)*(?:Document\s+)?", re.IGNORECASE)
+_BLOCK_END_RE = re.compile(r"</(?:div|tr|h\d)>|<br\s*/?>", re.IGNORECASE)  # la SEC met tout en <div> : sans saut, les titres se collent
+_JUNK_TITLE_RE = re.compile(
+    r"(?i)exhibit|\bex-?\d|iso4217|securities and exchange|form 8-k|commission file|for immediate release|@|https?:|\.htm|\d{6}|forward-looking"
+)
+_MONTHS_EN = "January February March April May June July August September October November December".split()
+
+
+def market_phrases(today: date) -> list[str]:
+    """Formules cherchées dans les 8-K : décisions datées, puis échéances du mois courant et des deux suivants."""
+    months = [_MONTHS_EN[(today.month - 1 + i) % 12] for i in range(3)]
+    return [*REGULATORY_PHRASES, "notice of award", "final investment decision",
+            *(f"{lead} {m}" for m in months for lead in ("no later than", "on or before", "expected by", "deadline of"))]  # fmt: skip
+
+
+def headline(text: str) -> str | None:
+    """Titre du communiqué joint : première ligne assez longue qui n'est ni l'en-tête de l'annexe ni celui du formulaire."""
+    lines = [_EX_PREFIX_RE.sub("", x) for x in text.splitlines()[:8]]
+    return next((x for x in lines if 30 <= len(x) <= 250 and not _JUNK_TITLE_RE.search(x)), None)
+
+
 def hints_at_event(item: NewsItem) -> bool:
     return bool(_HINT_RE.search(fold(f"{item.title}\n{item.summary}")))
 
@@ -56,38 +80,53 @@ class EventRadar:
         self.watchlist = {s.upper() for s in cfg.events.watchlist}
         self._last_tick: datetime | None = None
         self._last_sec: datetime | None = None
-        self._read_filings: set[str] = set()
+        self._last_market: datetime | None = None
+        self._market_until: date | None = None
+        self._collecting: asyncio.Task | None = None
         self._retry_at: dict[int, datetime] = {}
 
     # ------------------------------------------------------------- collecte
     def register(self, item: NewsItem) -> int:
         """Événements à venir d'un communiqué ; renvoie le nombre de nouveautés."""
-        groups = find_listing_groups(item.text)
-        listing = choose_listing([li for li, _ in groups[0]], self.cfg.settings.listing.exchange_priority) if groups else None
-        if listing is None:
-            return 0
-        published = item.t_published or item.t_seen
-        return self._store(listing.yahoo_symbol, item.text, published, title=item.title, url=item.url, source=item.source)
+        listing = choose_listing(parse(item).issuer_listings, self.cfg.settings.listing.exchange_priority)
+        return self._store(listing.yahoo_symbol, item) if listing else 0
 
-    def _store(self, symbol: str, text: str, published: datetime, *, title: str, url: str | None, source: str) -> int:
-        added, today = 0, et_date(self.clock())
-        for ev in extract_events(text, et_date(published), self.settings.extract_horizon_days):
-            if ev.day < today:
-                continue
-            added += self.db.insert_event(
-                symbol=symbol, day=ev.day.isoformat(), kind=ev.kind.value, by=ev.by, title=title, quote=ev.quote, url=url,
-                source=source, major=ev.kind in MAJOR_KINDS, t_seen=self.clock(),
-            )  # fmt: skip
+    def _store(self, symbol: str, item: NewsItem) -> int:
+        today = et_date(self.clock())
+        found = [e for e in extract_events(item.text, et_date(item.t_published or item.t_seen), self.settings.extract_horizon_days) if e.day >= today]
+        if not found:
+            return 0
+        added = sum(
+            self.db.insert_event(
+                symbol=symbol, day=ev.day.isoformat(), kind=ev.kind.value, by=ev.by, title=item.title, quote=ev.quote, url=item.url,
+                source=item.source, level="MAJOR" if symbol in self.watchlist else None,
+                amount_usd=None if ev.kind is EventKind.REGULATORY else self._amount_usd(item, ev.quote, symbol),
+                t_seen=self.clock(), published=item.t_published,
+            )
+            for ev in found
+        )  # fmt: skip
+        for ev in found:
+            if ev.kind is EventKind.REGULATORY and item.t_published and _MOVED_RE.search(fold(ev.quote)):
+                self.db.supersede_events(symbol, ev.kind.value, ev.day.isoformat(), item.t_published)
         if added:
-            log.info("événements à venir : %d pour %s (%s)", added, symbol, title[:80])
+            log.info("événements à venir : %d pour %s (%s)", added, symbol, item.title[:80])
         return added
+
+    def _amount_usd(self, item: NewsItem, quote: str, symbol: str) -> float | None:
+        """Montant en jeu : celui de la phrase ou du titre. Un montant cité ailleurs dans le texte n'a souvent aucun rapport."""
+        det = parse(item.model_copy(update={"title": quote, "body": item.title, "summary": ""}))
+        money = det.primary_money
+        if money is None:
+            return None
+        rate, _ = self.fx.to_usd(money.currency or parse(item).doc_currency or ("CAD" if "." in symbol else "USD"))
+        return money.value * rate if rate else None
 
     def load_manual(self) -> int:
         today = et_date(self.clock())
         return sum(
             self.db.insert_event(
                 symbol=e.symbol.upper(), day=e.date.isoformat(), kind=e.kind.value, by=e.by, title=e.title, quote=e.details,
-                url=e.url, source="config/events.yaml", major=True, t_seen=self.clock(),
+                url=e.url, source="config/events.yaml", level="MAJOR", amount_usd=None, t_seen=self.clock(),
             )
             for e in self.cfg.events.events
             if e.date >= today
@@ -98,22 +137,54 @@ class EventRadar:
         added, since = 0, self.clock() - timedelta(days=self.settings.sec_lookback_days)
         for symbol in sorted(s for s in self.watchlist if "." not in s):
             for filing in await self.edgar.recent_filings(symbol, since, form="8-K", count=40):
-                if not filing.url or filing.url in self._read_filings:
+                if not filing.url or self.db.event_doc_read(filing.url):
                     continue
                 try:
                     for doc in await self._filing_documents(filing.url):
-                        text = html_to_text(await self._sec_get(doc))[:SEC_CHARS]
-                        added += self._store(
-                            symbol, text, filing.filed_at or self.clock(), title=f"Dépôt SEC {filing.label()}", url=filing.url, source="SEC EDGAR"
-                        )
+                        added += self._store(symbol, await self._sec_item(doc, filing.filed_at or self.clock(), filing.label(), filing.url))
                 except httpx.HTTPError as exc:
                     log.warning("dépôt SEC illisible %s : %r", filing.url, exc)
                     continue
-                self._read_filings.add(filing.url)
+                self.db.mark_event_doc(filing.url)
         return added
 
+    async def scan_market(self) -> int:
+        """8-K de toutes les sociétés américaines qui contiennent une formule d'événement daté (recherche plein texte SEC)."""
+        today, added, complete = et_date(self.clock()), 0, True
+        # Un jour de recouvrement : la SEC indexe certains dépôts avec du retard ; les documents déjà lus sont sautés.
+        hits: dict[str, SearchHit] = {}
+        for phrase in market_phrases(today):
+            days = self.settings.regulatory_lookback_days if phrase in REGULATORY_PHRASES else self.settings.market_lookback_days
+            start = (self._market_until or today - timedelta(days=days)) - timedelta(days=1)
+            found = await self.edgar.search(phrase, start, today)
+            complete &= found is not None
+            hits |= {h.url: h for h in found or [] if not self.db.event_doc_read(h.url)}
+        # Du plus ancien au plus récent : une date reportée remplace alors la précédente. Quatre lectures à la fois.
+        ordered = sorted(hits.values(), key=lambda h: h.filed)
+        for i in range(0, len(ordered), 4):
+            batch = ordered[i : i + 4]
+            items = await asyncio.gather(*(self._hit_item(h) for h in batch))
+            for hit, item in zip(batch, items):
+                if item is not None:
+                    self.db.mark_event_doc(hit.url)
+                    added += self._store(hit.ticker.replace(".", "-"), item)
+        if complete:
+            self._market_until = today
+        return added
+
+    async def _hit_item(self, hit: SearchHit) -> NewsItem | None:
+        try:
+            return await self._sec_item(hit.url, datetime.combine(hit.filed, time(12), tzinfo=ET), hit.label, hit.url, titled=hit.press_release)
+        except httpx.HTTPError as exc:
+            log.info("document SEC illisible %s : %r", hit.url, exc)
+            return None
+
+    async def _sec_item(self, doc: str, filed: datetime, label: str, link: str, titled: bool = True) -> NewsItem:
+        text = html_to_text(_BLOCK_END_RE.sub(r"\g<0><p></p>", await self._sec_get(doc)))[:SEC_CHARS]
+        return NewsItem(source="SEC EDGAR", url=link, title=(titled and headline(text)) or f"Dépôt SEC {label}", body=text, t_published=filed, t_seen=self.clock())
+
     async def _sec_get(self, url: str) -> str:
-        await asyncio.sleep(0.15)  # la SEC limite à 10 requêtes par seconde
+        await asyncio.sleep(0.4)  # la SEC limite à 10 requêtes par seconde
         resp = await self.http.get(url, headers=self.edgar.headers, follow_redirects=True)
         resp.raise_for_status()
         return resp.text
@@ -132,14 +203,27 @@ class EventRadar:
             return 0
         self._last_tick = now
         self.load_manual()
-        if self.settings.sec_enabled and (self._last_sec is None or now - self._last_sec >= timedelta(hours=self.settings.sec_interval_hours)):
-            self._last_sec = now
-            await self.scan_sec()
+        # En tâche de fond : le premier passage lit des centaines de documents, la surveillance des nouvelles ne doit pas attendre.
+        if self.settings.sec_enabled and (self._collecting is None or self._collecting.done()):
+            self._collecting = asyncio.create_task(self._collect(now))
+        if force and self._collecting is not None:
+            await self._collecting
         if self.notifier is None:
             return 0
         sent = await self._send_due(now)
         await self._maybe_agenda(now)
         return sent
+
+    async def _collect(self, now: datetime) -> None:
+        try:
+            if self.watchlist and (self._last_sec is None or now - self._last_sec >= timedelta(hours=self.settings.sec_interval_hours)):
+                self._last_sec = now
+                await self.scan_sec()
+            if self.settings.market_scan and (self._last_market is None or now - self._last_market >= timedelta(hours=self.settings.market_scan_hours)):
+                self._last_market = now
+                await self.scan_market()
+        except Exception:  # noqa: BLE001 — une panne de la SEC ne doit pas arrêter le radar
+            log.exception("lecture de la SEC en échec")
 
     def _stage(self, days_left: int, done: set[str]) -> str | None:
         """Message dû maintenant. Le rappel le plus serré remplace ceux qu'une pause du bot a fait manquer."""
@@ -152,19 +236,21 @@ class EventRadar:
         assert self.notifier is not None
         today, channel, sent = et_date(now), self.notifier.channel, 0
         day_start = iso(datetime.combine(today, datetime.min.time(), tzinfo=ET).astimezone(UTC))
-        budget = self.settings.max_alerts_per_day - self.db.query(
-            "SELECT COUNT(*) n FROM alerts WHERE kind = 'event' AND delivered = 1 AND channel = ? AND t_alert >= ?", (channel, day_start)
-        )[0]["n"]  # fmt: skip
+        new_today = self.db.query(
+            "SELECT COUNT(*) n FROM alerts WHERE kind = 'event' AND tier = 'NEW' AND delivered = 1 AND channel = ? AND t_alert >= ?",
+            (channel, day_start),
+        )[0]["n"]
         markets: dict[str, MarketData] = {}
-        for row in self.db.upcoming_events(today, major_only=True):
-            if sent >= budget:
-                log.warning("radar d'événements : plafond quotidien atteint, suite demain")
-                break
+        for row in self.db.upcoming_events(today):
+            if row["level"] == "MINOR":
+                continue
             days_left = (date.fromisoformat(row["day"]) - today).days
             done = self.db.event_stages(row["id"], channel)
             stage = self._stage(days_left, done)
             if stage is None or self._retry_at.get(row["id"], now) > now:
                 continue
+            if not done and new_today >= self.settings.max_alerts_per_day:
+                continue  # plafond des nouveautés atteint : suite demain ; les rappels, eux, partent toujours
             symbol = row["symbol"]
             if symbol not in markets:
                 try:
@@ -173,31 +259,29 @@ class EventRadar:
                     log.warning("tendance de %s indisponible : %r", symbol, exc)
                     markets[symbol] = MarketData(symbol=symbol, provider="none", fetched_at=now)
             md = markets[symbol]
-            if not self._tradable(symbol, md, manual=row["source"] == "config/events.yaml"):
-                self._retry_at[row["id"]] = now + timedelta(hours=12)
-                continue
+            if row["level"] is None:
+                verdict = is_major(row["kind"], row["quote"] or "", row["amount_usd"], md, self._rate(symbol, md), self.settings)
+                if verdict is None:  # cours indisponibles : on rejuge plus tard
+                    self._retry_at[row["id"]] = now + timedelta(hours=6)
+                    continue
+                self.db.set_event_level(row["id"], "MAJOR" if verdict else "MINOR")
+                if not verdict:
+                    continue
             trend = compute_trend(md.daily_bars())
             messages = build_event_message(dict(row), days_left, trend, md, reminder=bool(done))
             ok, err = await self.notifier.send(messages)
             self.db.insert_alert(
-                score_id=None, news_id=None, kind="event", tier=None, channel=channel, t_alert=now, latency_seconds=None,
+                score_id=None, news_id=None, kind="event", tier="REMINDER" if done else "NEW", channel=channel, t_alert=now, latency_seconds=None,
                 delivered=ok, error=err, payload=messages[0],
             )  # fmt: skip
             if ok:
                 self.db.mark_event_stage(row["id"], stage, channel, now)
                 sent += 1
+                new_today += not done
         return sent
 
-    def _tradable(self, symbol: str, md: MarketData, manual: bool) -> bool:
-        """Hors liste de suivi : ni géant (l'événement ne le fera pas bouger), ni titre impossible à revendre."""
-        if manual or symbol in self.watchlist:
-            return True
-        rate, _ = self.fx.to_usd(md.quote_currency or ("CAD" if "." in symbol else "USD"))
-        bars = md.daily_bars()[-20:]
-        if not rate or not md.market_cap or not bars:
-            return False
-        adv = sum(b.v * b.c for b in bars) / len(bars) * rate
-        return md.market_cap * rate <= self.settings.max_market_cap_usd and adv >= self.settings.min_dollar_volume_usd
+    def _rate(self, symbol: str, md: MarketData) -> float | None:
+        return self.fx.to_usd(md.quote_currency or ("CAD" if "." in symbol else "USD"))[0]
 
     async def _maybe_agenda(self, now: datetime) -> None:
         """Dimanche dès 18 h HE, ou lundi si le bot était éteint : les 14 prochains jours en un message."""
@@ -213,7 +297,7 @@ class EventRadar:
             return
         rows = [
             dict(r) for r in self.db.upcoming_events(local.date(), until=local.date() + timedelta(days=14))
-            if r["major"] or r["symbol"] in self.watchlist or r["kind"] == EventKind.CLOSING.value
+            if r["level"] == "MAJOR"
         ]  # fmt: skip
         if not rows:
             return

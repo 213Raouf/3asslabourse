@@ -7,6 +7,8 @@ import pytest
 
 from catalyst.config import EventsFile, ManualEvent
 from catalyst.events.extract import EventKind, extract_events
+from catalyst.events.major import is_major
+from catalyst.ingest.edgar import parse_search
 from catalyst.market.fx import FxRates
 from catalyst.market.static import StaticProvider
 from catalyst.models import Bar
@@ -66,6 +68,8 @@ def test_kinds(text, day, kind):
         "The agreement was signed and runs for many years, to June 30, 2031.",  # hors horizon
         "So long as Executive executes this Release on or after the Separation Date, received no later than January 12, 2027.",
         "ServiceNow Investors: February 11, 2027, Filing Deadline in Securities Fraud Class Action",
+        # Réel (NUVB) : la FDA a déjà répondu
+        "The FDA approved the drug four months ahead of the January 4, 2027, target action date.",
         "We may sign an agreement next year.",  # aucune date
         "The office reopens on January 4, 2027.",  # date sans événement
     ],
@@ -169,7 +173,7 @@ async def test_manual_event_and_sunday_agenda(setup):
     pipe.events.cfg.events.events = [ManualEvent(symbol="FRMI", date=date(2027, 1, 6), kind="CONTRACT", title="Subvention", by=True)]
     await pipe.events.tick(force=True)
     await pipe.events.tick(force=True)
-    agendas = [m["content"] for m in rec.sent if "Agenda" in m.get("content", "")]
+    agendas = [m["content"] for m in rec.sent if "14 prochains jours" in m.get("content", "")]
     assert len(agendas) == 1 and "≤ mer. 6 janvier — ⭐ **FRMI**" in agendas[0]
     assert len(_events(rec)) == 1 and "À VENIR" in _events(rec)[0]  # 1er message, même à J-3 : pas un « rappel »
 
@@ -195,3 +199,51 @@ async def test_sec_filing_exhibit_is_read(cfg):
         assert await pipe.events.scan_sec() == 1
     (row,) = pipe.db.upcoming_events(TODAY)
     assert (row["day"], row["kind"], row["source"]) == ("2027-01-06", "CONTRACT", "SEC EDGAR")
+
+
+PDUFA = "The FDA target action date is March 15, 2027."
+
+
+@pytest.mark.parametrize(
+    "kind, quote, amount, cap, volume, expected",
+    [
+        ("REGULATORY", PDUFA, None, 1e9, 1e6, True),
+        ("REGULATORY", PDUFA, None, 500e9, 1e6, False),  # géant : un produit ne change pas grand-chose
+        ("REGULATORY", PDUFA, None, 100e6, 1e6, False),  # trop petite
+        ("REGULATORY", PDUFA, None, 1e9, 1000, False),  # presque pas échangée
+        ("REGULATORY", PDUFA, None, None, 1e6, None),  # taille inconnue : à rejuger
+        ("CONTRACT", "sign", 50e6, 1e9, 1e6, True),  # 5 %
+        ("CONTRACT", "sign", 10e6, 1e9, 1e6, False),
+        ("CONTRACT", "sign", 2e9, 500e9, 1e6, True),  # 2 G$
+        ("CONTRACT", "sign", None, 1e9, 1e6, False),
+        ("VOTE", "special meeting", 900e6, 1e9, 1e6, False),
+    ],
+)
+def test_major_threshold(cfg, kind, quote, amount, cap, volume, expected):
+    md = make_market_data("X", currency="USD", market_cap=cap, daily_volume=volume)
+    assert is_major(kind, quote, amount, md, 1.0, cfg.settings.events) is expected
+
+
+def _hit(name, filename, file_type):  # noqa: ANN001, ANN202
+    return {"_id": f"0000000001-26-000001:{filename}", "_source": {"ciks": ["0000000007"], "display_names": [name], "file_type": file_type,
+            "file_date": "2026-12-10", "form": "8-K", "items": ["8.01"]}}  # fmt: skip
+
+
+def test_sec_search_keeps_listed_companies_and_press_releases():
+    hits = parse_search({"hits": {"hits": [
+        _hit("Acme Bio, Inc.  (ACME, ACMEW)  (CIK 0000000007)", "ex99.htm", "EX-99.1"),
+        _hit("Mortgage Trust 2026  (CIK 0000000008)", "a.htm", "8-K"),
+        _hit("Acme Bio, Inc.  (ACME)  (CIK 0000000007)", "loan.htm", "EX-10.1"),
+    ]}})  # fmt: skip
+    assert [(h.ticker, h.url) for h in hits] == [("ACME", "https://www.sec.gov/Archives/edgar/data/7/000000000126000001/ex99.htm")]
+
+
+async def test_postponed_date_replaces_the_old_one(setup):
+    pipe, clock, rec = setup
+    pipe.events.watchlist = set()
+    old, new = PUB - timedelta(days=30), PUB
+    pipe.events.register(news("Fermi", "Fermi Inc. (NASDAQ: FRMI) has a PDUFA target action date of January 5, 2027.", published=old, t_seen=PUB))
+    pipe.events.register(news("Fermi", "Fermi Inc. (NASDAQ: FRMI) said the PDUFA target action date is now January 12, 2027.", published=new, t_seen=PUB))
+    await pipe.events.tick(force=True)
+    assert [r["level"] for r in pipe.db.upcoming_events(TODAY)][0] == "MINOR"
+    assert all("5 janvier" not in m["embeds"][0]["description"] for m in rec.sent if m.get("embeds"))

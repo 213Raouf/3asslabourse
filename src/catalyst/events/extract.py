@@ -26,10 +26,6 @@ class EventKind(str, Enum):
     CONFERENCE = "CONFERENCE"
 
 
-# Peuvent changer la valeur de la société à eux seuls : alerte + rappels. Les autres vont seulement dans l'agenda.
-MAJOR_KINDS = frozenset({EventKind.CONTRACT, EventKind.REGULATORY, EventKind.VOTE, EventKind.HEARING, EventKind.DEADLINE})
-
-
 @dataclass(frozen=True)
 class UpcomingEvent:
     day: date
@@ -55,6 +51,7 @@ _BY_RE = re.compile(r"(?:\bby|no later than|on or before|\bbefore|prior to|\bunt
 _NOISE_RE = re.compile(
     r"dividend|dividende|distribution payable|replay|rediffusion|archived|holders? of record|record date|warrants?\b|notes due|"
     r"fiscal year end|year end(?:ed|ing)|quarter end(?:ed|ing)|exercice (?:clos|se terminant)|hold period|stock options?|"
+    r"(?:months?|weeks?|days?|well) (?:ahead|in advance) of|"  # approuvé avant la date prévue : plus rien à attendre
     r"lead plaintiff|class action|securities fraud|severance|separation date|employment agreement|revocation right|"
     r"maturity|maturing|interest payment|registration (?:fee|deadline)|early.bird"
 )
@@ -92,13 +89,14 @@ _KINDS: list[tuple[EventKind, re.Pattern[str]]] = [
 
 _ABBREV_RE = re.compile(r"\b(Inc|Corp|Ltd|Co|No|St|Dr|Mr|Ms|U\.S|a\.m|p\.m|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)\.(?=\s)")
 _SENTENCE_RE = re.compile(r"(?<=[.!?;])\s+(?=[A-ZÀ-Ý«“\"•])")
+_GLUED_RE = re.compile(r"(?<=[a-z0-9)])\.(?=[A-Z][a-z])")  # « January 29, 2027.Forward-Looking » (HTML de la SEC)
 _DOT = "\u2024"  # point protégé
 
 
 def sentences(text: str) -> list[str]:
     out: list[str] = []
     for line in text.splitlines():
-        line = normalize_ws(line)
+        line = _GLUED_RE.sub(". ", normalize_ws(line))
         if line:
             out += [s.replace(_DOT, ".") for s in _SENTENCE_RE.split(_ABBREV_RE.sub(lambda m: m.group(1) + _DOT, line))]
     return out
@@ -118,6 +116,14 @@ def _to_date(m: re.Match[str], today: date) -> date | None:
         return None
 
 
+def _excerpt(sentence: str, position: float, width: int = 420) -> str:
+    """Passage autour de la date quand la phrase est très longue (listes et diapositives des dépôts SEC)."""
+    if len(sentence) <= width:
+        return sentence
+    start = min(max(0, int(position * len(sentence)) - width * 2 // 3), len(sentence) - width)
+    return ("…" if start else "") + sentence[start : start + width].strip() + ("…" if start + width < len(sentence) else "")
+
+
 def classify(folded: str) -> EventKind | None:
     return next((kind for kind, pattern in _KINDS if pattern.search(folded)), None)
 
@@ -134,6 +140,6 @@ def extract_events(text: str, today: date, horizon_days: int = 120) -> list[Upco
         if kind is None:
             continue
         for m, day in matches:
-            event = UpcomingEvent(day=day, kind=kind, quote=sentence[:600], by=bool(_BY_RE.search(folded[: m.start()])))
+            event = UpcomingEvent(day=day, kind=kind, quote=_excerpt(sentence, m.start() / len(folded)), by=bool(_BY_RE.search(folded[: m.start()])))
             found.setdefault((day, kind), event)
     return sorted(found.values(), key=lambda e: (e.day, e.kind.value))

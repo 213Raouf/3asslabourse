@@ -122,25 +122,33 @@ Messages envoyés pour une alerte :
 ### 📅 Radar d'événements à venir
 
 Le reste du bot réagit à ce qui vient de sortir ; le radar prévient **avant**. Il cherche dans chaque communiqué les dates
-futures (« executing the agreement no later than January 6, 2027 ») et enregistre contrats à signer, décisions
-réglementaires, votes, audiences et dates limites. Il lit aussi les 8-K de ta liste de suivi.
+futures (« executing the agreement no later than January 6, 2027 »), et toutes les heures dans les **8-K de toutes les
+sociétés américaines** (recherche plein texte de la SEC). Aucune liste de titres à remplir.
+
+Tout est enregistré, mais seuls les événements **majeurs** alertent (`events/major.py`, réglable dans `settings.yaml`) :
+
+- société d'au moins 300 M$, avec au moins 5 M$ échangés par jour ;
+- et soit une décision réglementaire datée (FDA…) pour une société de 20 G$ ou moins ;
+- soit un contrat, une audience ou une date limite dont le montant pèse au moins 5 % de la société, ou 1 G$.
 
 | Message | Quand |
 |---|---|
-| 📅 À venir | dès la découverte, si la date est à 45 jours ou moins |
+| 📅 À venir | dès la découverte, si la date est à 45 jours ou moins (5 nouveautés par jour au plus) |
 | ⏰ Rappel | à J-7 et J-1 |
 | 🗓 Agenda | dimanche à 18 h HE (ou lundi si le bot était éteint) : les 14 prochains jours |
 
 Chaque alerte donne la phrase source, la **tendance** (5 et 20 séances, moyenne 50 j, volume), les deux scénarios et quoi
-faire pour éviter l'événement. **Le bot connaît la date, pas le résultat.** Liste de suivi et dates à la main (réunion
-locale, article de journal) : `config/events.yaml`.
+faire pour éviter l'événement. **Le bot connaît la date, pas le résultat.**
 
 ```bash
 .venv/bin/catalyst events --dry-run
 ```
 
-Limites : seules les dates écrites dans un communiqué, un 8-K ou `events.yaml` sont vues. Une réunion municipale annoncée
-seulement dans la presse locale doit être ajoutée à la main.
+`--all` affiche aussi les événements mineurs. Le premier passage lit environ 200 documents SEC (2 minutes).
+
+Limites : un contrat sans montant écrit près de la date n'est pas jugé majeur. Les dépôts canadiens (SEDAR+) ne sont pas
+lus, seulement les communiqués. Une réunion annoncée seulement dans un journal local s'ajoute à la main dans
+`config/events.yaml`.
 
 ### L'analyste IA : 3 agents plutôt qu'une requête
 
@@ -247,7 +255,7 @@ Précision de l'extraction champ par champ sur le golden set (ajouter `--llm` po
 | Fichier | Contenu |
 |---|---|
 | `config/sources.yaml` | flux RSS, intervalle de poll, flux des halts |
-| `config/events.yaml` | liste de suivi et événements à venir saisis à la main |
+| `config/events.yaml` | événements à venir ajoutés à la main (facultatif) |
 | `config/keywords.yaml` | mots-clés déclencheurs, signaux de dilution, bruit exclu (spam des cabinets d'avocats…) |
 | `config/thresholds.yaml` | **tous** les seuils du moteur quant (rampes, fermeté, priced-in, RVOL, liquidité, niveaux) |
 | `config/sector_margins.yaml` | marges supposées par secteur (hypothèse grossière, affichée dans l'alerte) |
@@ -287,7 +295,7 @@ src/catalyst/
   outcomes/             suivi des résultats, rapport
   backtest/             rejeu des seuils
   pipeline.py, cli.py   orchestrateur et ligne de commande
-tests/                  222 tests hors-ligne (+ fixtures/golden)
+tests/                  236 tests hors-ligne (+ fixtures/golden)
 examples/               communiqué et données de marché fictifs pour la démo
 ```
 

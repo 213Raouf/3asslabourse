@@ -61,10 +61,20 @@ def build_event_message(event: dict, days_left: int, trend: Trend, md: MarketDat
     when = f"{'au plus tard ' if event['by'] else ''}{fmt_day(day)} ({_when(days_left)})"
     name = f" · {md.long_name}" if md.long_name else ""
     cap = f"\nCapitalisation {fmt_money(md.market_cap, md.quote_currency)}" if md.market_cap else ""
+    if event.get("amount_usd"):
+        share = f", soit {fmt_pct(event['amount_usd'] / md.market_cap, signed=False)} de la société" if md.market_cap and (md.quote_currency or "USD") == "USD" else ""
+        cap += f"\nMontant cité : {fmt_money(event['amount_usd'], 'USD')}{share}"
     early = " L'annonce peut sortir à tout moment avant cette date." if event["by"] else ""
     manual = event["source"] == "config/events.yaml" and event["url"]
     source = urlsplit(event["url"]).netloc.removeprefix("www.") if manual else source_label(event["source"] or "")
-    link = f"[{source}]({event['url']})" if event["url"] else source
+    if event.get("published"):
+        said = date.fromisoformat(event["published"][:10])
+        source += f", {said.day} {_MONTHS[said.month - 1]}"
+        age = (day - said).days - days_left
+        if age > 30:
+            source += f" · ⚠ annoncé il y a {age} jours, vérifier que rien n'est déjà sorti depuis"
+    label, _, warning = source.partition(" · ")
+    link = (f"[{label}]({event['url']})" if event["url"] else label) + (f"\n{warning}" if warning else "")
     embed = {
         "title": _trim(f"{'⏰ RAPPEL' if reminder else '📅 À VENIR'} — {symbol}{name}", 256),
         "description": _trim(f"**{KIND_LABELS.get(kind, kind)}**\n🗓 **{when}**{cap}", 4096),
@@ -86,8 +96,8 @@ def build_event_message(event: dict, days_left: int, trend: Trend, md: MarketDat
 
 
 def build_agenda_message(rows: list[dict], today: date, watchlist: set[str]) -> list[dict]:
-    lines = ["🗓 **Agenda des 14 prochains jours** (⭐ = liste de suivi)"]
-    shown = sorted(rows, key=lambda r: (r["symbol"] not in watchlist, not r["major"], r["day"]))[:15]
+    lines = ["🗓 **Événements majeurs des 14 prochains jours**"]
+    shown = sorted(rows, key=lambda r: (r["symbol"] not in watchlist, r["day"]))[:15]
     for r in sorted(shown, key=lambda r: r["day"]):
         d = date.fromisoformat(r["day"])
         star = "⭐ " if r["symbol"] in watchlist else ""

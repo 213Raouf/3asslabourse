@@ -113,13 +113,21 @@ class EventsConfig(BaseModel):
     extract_horizon_days: int = 120  # dates enregistrées jusqu'à N jours d'avance
     alert_horizon_days: int = 45  # 1er message dès que l'événement est à N jours ou moins
     reminder_days: list[int] = Field(default_factory=lambda: [7, 1])
-    max_alerts_per_day: int = 8
-    max_market_cap_usd: float = 10e9  # hors liste de suivi
-    min_dollar_volume_usd: float = 500_000
+    max_alerts_per_day: int = 5  # nouveaux événements (les rappels ne comptent pas)
+    # « Majeur » (hors liste de suivi et dates saisies à la main) : voir events/major.py
+    min_market_cap_usd: float = 300e6
+    min_dollar_volume_usd: float = 5e6
+    min_amount_to_cap: float = 0.05  # montant en jeu ≥ 5 % de la valeur de la société…
+    min_amount_usd: float = 1e9  # … ou ≥ 1 G$ dans l'absolu
+    regulatory_max_cap_usd: float = 20e9  # au-delà, la décision sur UN produit fait peu bouger le titre
     weekly_agenda: bool = True
     sec_enabled: bool = True
     sec_interval_hours: float = 6.0
     sec_lookback_days: int = 60
+    market_scan: bool = True  # recherche plein texte dans les 8-K de TOUTES les sociétés américaines
+    market_scan_hours: float = 1.0
+    market_lookback_days: int = 21  # premier passage
+    regulatory_lookback_days: int = 90  # une date FDA est annoncée des mois à l'avance
 
 
 class ManualEvent(BaseModel):

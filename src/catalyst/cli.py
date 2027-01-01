@@ -135,8 +135,9 @@ async def cmd_events(cfg: AppConfig, args: argparse.Namespace) -> int:
         args.no_llm = args.no_ai = True
         pipeline = _build_pipeline(cfg, db, http, args)
         sent = await pipeline.events.tick(force=True)
-    rows = db.upcoming_events(et_date(utcnow()))
-    print(f"{sent} message(s) envoyé(s) · {len(rows)} événement(s) à venir")
+    everything = db.upcoming_events(et_date(utcnow()))
+    rows = everything if args.all else [r for r in everything if r["level"] == "MAJOR"]
+    print(f"{sent} message(s) envoyé(s) · {len(everything)} événement(s) à venir, dont {sum(r['level'] == 'MAJOR' for r in everything)} majeur(s)")
     for r in rows:
         print(f"  {'≤' if r['by'] else ' '} {r['day']}  {r['symbol']:8s} {r['kind']:11s} {r['title'][:90]}")
     return 0
@@ -317,6 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("events", help="événements à venir : met à jour, envoie les alertes dues, affiche l'agenda")
     p.add_argument("--dry-run", action="store_true", help="messages dans la console au lieu de Discord")
     p.add_argument("--market-json", help="données de marché statiques (mode hors-ligne)")
+    p.add_argument("--all", action="store_true", help="affiche aussi les événements jugés mineurs")
 
     sub.add_parser("check-apis", help="vérifie que chaque source existe encore (échec = disparue, avertissement = bloquée ou en panne)")
 

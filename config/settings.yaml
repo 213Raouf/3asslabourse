@@ -48,15 +48,20 @@ scanner:
     us: {min_change_pct: 8, min_rvol: 2.5, min_price: 1.0, min_dollar_volume: 2000000, min_market_cap: 50000000}
     ca: {min_change_pct: 8, min_rvol: 2.5, min_price: 0.10, min_dollar_volume: 300000, min_market_cap: 20000000}
 
-# Radar d'événements À VENIR : dates futures annoncées dans les communiqués, dépôts SEC de la liste de suivi et dates
+# Radar d'événements À VENIR : dates futures annoncées dans les communiqués, 8-K de toutes les sociétés américaines et dates
 # saisies dans config/events.yaml. 1er message à la découverte, rappels à J-7 et J-1, agenda le dimanche soir.
 events:
   enabled: true
   alert_horizon_days: 45
   reminder_days: [7, 1]
-  max_alerts_per_day: 8
-  max_market_cap_usd: 10000000000   # hors liste de suivi : au-delà, un événement isolé fait rarement bouger le titre
-  min_dollar_volume_usd: 500000
+  max_alerts_per_day: 5             # nouveaux événements ; les rappels passent toujours
+  # Seuil « majeur » : tout le marché est lu, mais seuls ces événements alertent
+  min_market_cap_usd: 300000000     # société d'au moins 300 M$
+  min_dollar_volume_usd: 5000000    # au moins 5 M$ échangés par jour
+  min_amount_to_cap: 0.05           # contrat / échéance : montant ≥ 5 % de la valeur de la société…
+  min_amount_usd: 1000000000        # … ou ≥ 1 G$
+  regulatory_max_cap_usd: 20000000000   # décision FDA et autres : société de 20 G$ ou moins
+  market_scan: true                 # 8-K de toutes les sociétés américaines, toutes les heures
   weekly_agenda: true
   sec_enabled: true                 # User-Agent : SEC_USER_AGENT dans .env
 

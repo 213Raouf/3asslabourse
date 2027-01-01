@@ -152,10 +152,13 @@ CREATE TABLE IF NOT EXISTS events (
     quote   TEXT,
     url     TEXT,
     source  TEXT,
-    major   INTEGER NOT NULL DEFAULT 0,
+    amount_usd REAL,
+    published TEXT,             -- date du document source
+    level   TEXT,               -- NULL = pas encore jugé, MAJOR = alerte, MINOR = enregistré seulement
     t_seen  TEXT NOT NULL,
     UNIQUE(symbol, day, kind)
 );
+CREATE TABLE IF NOT EXISTS event_docs (url TEXT PRIMARY KEY);  -- dépôts SEC déjà lus
 CREATE TABLE IF NOT EXISTS event_notices (
     event_id  INTEGER NOT NULL REFERENCES events(id),
     stage     TEXT NOT NULL,
@@ -399,22 +402,39 @@ class Database:
 
     # ------------------------------------------------------- événements à venir
     def insert_event(
-        self, *, symbol: str, day: str, kind: str, by: bool, title: str, quote: str, url: str | None, source: str, major: bool,
-        t_seen: datetime,
+        self, *, symbol: str, day: str, kind: str, by: bool, title: str, quote: str, url: str | None, source: str, level: str | None,
+        amount_usd: float | None, t_seen: datetime, published: datetime | None = None,
     ) -> int:  # fmt: skip
         """1 si l'événement est nouveau, 0 si (titre, date, type) est déjà connu."""
         cur = self.conn.execute(
-            "INSERT OR IGNORE INTO events (symbol, day, kind, by, title, quote, url, source, major, t_seen) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (symbol, day, kind, int(by), title, quote, url, source, int(major), iso(t_seen)),
+            "INSERT OR IGNORE INTO events (symbol, day, kind, by, title, quote, url, source, level, amount_usd, t_seen, published) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (symbol, day, kind, int(by), title, quote, url, source, level, amount_usd, iso(t_seen), iso(published)),
         )
         self.conn.commit()
         return cur.rowcount
 
-    def upcoming_events(self, since: date, until: date | None = None, major_only: bool = False) -> list[sqlite3.Row]:
+    def upcoming_events(self, since: date, until: date | None = None) -> list[sqlite3.Row]:
         return self.query(
-            "SELECT * FROM events WHERE day >= ? AND day <= ? AND major >= ? ORDER BY day, symbol",
-            (since.isoformat(), until.isoformat() if until else "9999", int(major_only)),
+            "SELECT * FROM events WHERE day >= ? AND day <= ? ORDER BY day, symbol",
+            (since.isoformat(), until.isoformat() if until else "9999"),
         )
+
+    def supersede_events(self, symbol: str, kind: str, new_day: str, published: datetime) -> None:
+        """Date reportée : les dates annoncées dans des documents plus anciens n'alertent plus."""
+        self.conn.execute(
+            "UPDATE events SET level = 'MINOR' WHERE symbol = ? AND kind = ? AND day != ? AND published < ?", (symbol, kind, new_day, iso(published))
+        )
+        self.conn.commit()
+
+    def set_event_level(self, event_id: int, level: str) -> None:
+        self.conn.execute("UPDATE events SET level = ? WHERE id = ?", (level, event_id))
+        self.conn.commit()
+
+    def event_doc_read(self, url: str) -> bool:
+        return bool(self.query("SELECT 1 FROM event_docs WHERE url = ?", (url,)))
+
+    def mark_event_doc(self, url: str) -> None:
+        self._insert("INSERT OR IGNORE INTO event_docs (url) VALUES (?)", (url,))
 
     def event_stages(self, event_id: int, channel: str) -> set[str]:
         return {r["stage"] for r in self.query("SELECT stage FROM event_notices WHERE event_id = ? AND channel = ?", (event_id, channel))}

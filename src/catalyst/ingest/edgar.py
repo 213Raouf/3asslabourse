@@ -11,11 +11,12 @@ Le bot utilise SEC_USER_AGENT (fichier .env) s'il est défini, sinon son User-Ag
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import feedparser
 import httpx
@@ -26,6 +27,10 @@ log = logging.getLogger(__name__)
 
 TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 COMPANY_FEED = "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={cik:010d}&type={form}&dateb=&owner=include&count={count}&output=atom"  # count : 10, 20, 40, 80 ou 100 (sinon HTTP 400)
+
+# Recherche plein texte de la SEC : tous les 8-K de toutes les sociétés, sans liste de titres
+SEARCH_URL = "https://efts.sec.gov/LATEST/search-index"
+_TICKER_IN_NAME_RE = re.compile(r"\(([A-Z][A-Z0-9.\-]{0,6})(?:,[^)]*)?\)\s+\(CIK")
 
 MATERIAL_ITEMS = frozenset({"1.01", "1.02", "2.01", "2.02", "3.01", "7.01", "8.01"})
 ITEM_LABELS_FR = {
@@ -60,6 +65,30 @@ class Filing:
         return f"{self.form}" + (f" ({items})" if items else "")
 
 
+@dataclass(frozen=True)
+class SearchHit:
+    ticker: str
+    url: str
+    filed: date
+    label: str
+    press_release: bool  # communiqué joint (EX-99) plutôt que formulaire
+
+
+def parse_search(data: dict) -> list[SearchHit]:
+    """Document principal et communiqués joints (EX-99) des sociétés cotées ; les contrats complets (EX-10) sont ignorés."""
+    hits = []
+    for h in data.get("hits", {}).get("hits", []):
+        src, (adsh, _, filename) = h["_source"], h["_id"].partition(":")
+        ticker = _TICKER_IN_NAME_RE.search((src.get("display_names") or [""])[0])
+        kind = src.get("file_type") or ""
+        if ticker is None or not (kind.startswith("8-K") or kind.startswith("EX-99")):
+            continue
+        url = f"https://www.sec.gov/Archives/edgar/data/{int(src['ciks'][0])}/{adsh.replace('-', '')}/{filename}"
+        label = Filing(form=src.get("form") or "8-K", filed_at=None, items=src.get("items") or []).label()
+        hits.append(SearchHit(ticker.group(1), url, date.fromisoformat(src["file_date"]), label, kind.startswith("EX-99")))
+    return hits
+
+
 def sec_user_agent(default: str) -> str:
     return os.environ.get("SEC_USER_AGENT") or default
 
@@ -84,6 +113,32 @@ class EdgarClient:
                 log.warning("EDGAR : table des tickers indisponible (%r)", exc)
                 return None
         return self._tickers.get(ticker.upper().replace(".", "-")) or self._tickers.get(ticker.upper())
+
+    async def search(self, phrase: str, start: date, end: date) -> list[SearchHit] | None:
+        """300 documents 8-K au plus ; None si la recherche est en panne (elle renvoie parfois une erreur 500 passagère)."""
+        params = {"q": f'"{phrase}"', "forms": "8-K", "dateRange": "custom", "startdt": start.isoformat(), "enddt": end.isoformat()}
+        out: list[SearchHit] = []
+        for offset in (0, 100, 200):
+            data = await self._search_page(phrase, params | {"from": str(offset)})
+            if data is None:
+                return None
+            out += parse_search(data)
+            if len(data["hits"]["hits"]) < 100:
+                break
+        return out
+
+    async def _search_page(self, phrase: str, params: dict[str, str]) -> dict | None:
+        for attempt in range(3):
+            try:
+                resp = await self.client.get(SEARCH_URL, params=params, headers=self.headers)
+                resp.raise_for_status()
+                data = resp.json()
+                data["hits"]["hits"]  # noqa: B018 — KeyError si le format change
+                return data
+            except (httpx.HTTPError, ValueError, KeyError) as exc:
+                log.info("recherche SEC « %s » : essai %d en échec (%r)", phrase, attempt + 1, exc)
+                await asyncio.sleep(1.0)
+        return None
 
     async def recent_filings(self, ticker: str, since: datetime, form: str = "8-K", count: int = 10) -> list[Filing]:
         cik = await self.cik_for(ticker)
