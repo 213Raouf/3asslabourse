@@ -294,3 +294,6 @@ examples/               communiqué et données de marché fictifs pour la démo
 ```bash
 .venv/bin/python -m pytest
 ```
+
+**CI** (`.github/workflows/ci.yml`) : tests importants et `catalyst check-apis`, une seule fois à l'ouverture d'une PR. Les
+commits ajoutés ensuite ne la relancent pas : onglet Actions › CI › « Run workflow » pour la relancer.
