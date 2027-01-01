@@ -48,6 +48,18 @@ scanner:
     us: {min_change_pct: 8, min_rvol: 2.5, min_price: 1.0, min_dollar_volume: 2000000, min_market_cap: 50000000}
     ca: {min_change_pct: 8, min_rvol: 2.5, min_price: 0.10, min_dollar_volume: 300000, min_market_cap: 20000000}
 
+# Radar d'événements À VENIR : dates futures annoncées dans les communiqués, dépôts SEC de la liste de suivi et dates
+# saisies dans config/events.yaml. 1er message à la découverte, rappels à J-7 et J-1, agenda le dimanche soir.
+events:
+  enabled: true
+  alert_horizon_days: 45
+  reminder_days: [7, 1]
+  max_alerts_per_day: 8
+  max_market_cap_usd: 10000000000   # hors liste de suivi : au-delà, un événement isolé fait rarement bouger le titre
+  min_dollar_volume_usd: 500000
+  weekly_agenda: true
+  sec_enabled: true                 # User-Agent : SEC_USER_AGENT dans .env
+
 system:
   # Windows : empêche la mise en veille AUTOMATIQUE pendant `catalyst run` (le 27/11, veille de 13 h 49 à 19 h 13).
   # Capot fermé ou bouton d'alimentation : la veille reste possible (régler les options d'alimentation).

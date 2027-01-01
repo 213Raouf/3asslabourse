@@ -115,6 +115,22 @@ async def cmd_run(cfg: AppConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+async def cmd_events(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """Met à jour le radar d'événements, envoie ce qui est dû, puis affiche l'agenda."""
+    from catalyst.timeutil import et_date
+
+    db = Database(args.db or cfg.settings.database_path)
+    async with _http(cfg) as http:
+        args.no_llm = args.no_ai = True
+        pipeline = _build_pipeline(cfg, db, http, args)
+        sent = await pipeline.events.tick(force=True)
+    rows = db.upcoming_events(et_date(utcnow()))
+    print(f"{sent} message(s) envoyé(s) · {len(rows)} événement(s) à venir")
+    for r in rows:
+        print(f"  {'≤' if r['by'] else ' '} {r['day']}  {r['symbol']:8s} {r['kind']:11s} {r['title'][:90]}")
+    return 0
+
+
 async def cmd_check_feeds(cfg: AppConfig, args: argparse.Namespace) -> int:
     from catalyst.ingest.rss import FeedPoller
     from catalyst.market.halts import parse_nasdaq_halts
@@ -287,6 +303,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-llm", action="store_true", help="force l'extraction par règles seules")
     p.add_argument("--no-ai", action="store_true", help="désactive l'analyste IA (aucun appel à Gemini / Claude)")
 
+    p = sub.add_parser("events", help="événements à venir : met à jour, envoie les alertes dues, affiche l'agenda")
+    p.add_argument("--dry-run", action="store_true", help="messages dans la console au lieu de Discord")
+    p.add_argument("--market-json", help="données de marché statiques (mode hors-ligne)")
+
     sub.add_parser("check-feeds", help="vérifie que chaque flux RSS répond")
 
     p = sub.add_parser("inject", help="analyse un communiqué local (.txt : 1re ligne = titre, ou .json)")
@@ -349,6 +369,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config)
     handlers = {
         "run": cmd_run,
+        "events": cmd_events,
         "check-feeds": cmd_check_feeds,
         "inject": cmd_inject,
         "ai-check": cmd_ai_check,

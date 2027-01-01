@@ -1,0 +1,96 @@
+"""Messages Discord du radar d'événements à venir."""
+
+from __future__ import annotations
+
+from datetime import date
+
+from catalyst.events.extract import EventKind
+from catalyst.models import MarketData
+from catalyst.notify.discord import _field, _fit_embed, _trim
+from catalyst.notify.format import fmt_money, fmt_pct, fmt_price, fr_number, source_label
+from catalyst.quant.trend import Trend
+
+KIND_LABELS = {
+    "CONTRACT": "Contrat ou subvention à signer / attribuer",
+    "REGULATORY": "Décision réglementaire",
+    "VOTE": "Vote",
+    "HEARING": "Audience ou réunion publique",
+    "DEADLINE": "Date limite",
+    "CLOSING": "Clôture ou lancement prévu",
+    "EARNINGS": "Résultats financiers",
+    "CONFERENCE": "Conférence",
+}
+# (si ça se passe bien, si ça se passe mal)
+SCENARIOS = {
+    "CONTRACT": ("signature annoncée, surtout avec un montant ferme", "report, conditions changées ou silence après la date"),
+    "REGULATORY": ("approbation sans restriction", "refus, report ou demande de données : chute souvent brutale, avec un écart à l'ouverture"),
+    "VOTE": ("approbation (souvent déjà attendue, donc petit effet)", "rejet ou report : la surprise est du côté négatif"),
+    "HEARING": ("avis favorable ou dossier qui avance", "opposition, report ou nouvelles conditions"),
+    "DEADLINE": ("condition remplie ou délai prolongé avant la date", "date dépassée sans accord : l'autre partie peut se retirer"),
+}
+_DAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+_MONTHS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
+_ICONS = {"HAUSSIÈRE": "📈", "BAISSIÈRE": "📉", "INDÉCISE": "➡️", "INCONNUE": "❔"}
+
+
+def fmt_day(d: date) -> str:
+    return f"{_DAYS[d.weekday()]} {d.day}{'er' if d.day == 1 else ''} {_MONTHS[d.month - 1]} {d.year}"
+
+
+def _when(days: int) -> str:
+    return {0: "aujourd'hui", 1: "demain"}.get(days, f"dans {days} jours")
+
+
+def _trend_lines(t: Trend, md: MarketData) -> list[str]:
+    if t.label == "INCONNUE":
+        return ["❔ Cours indisponibles ou historique trop court : tendance non calculée."]
+    lines = [
+        f"{_ICONS[t.label]} **{t.label}** · {fmt_price(t.last)} {md.quote_currency or ''}".rstrip(),
+        f"5 séances {fmt_pct(t.ret_5d)} · 20 séances {fmt_pct(t.ret_20d)} · vs moyenne 50 j {fmt_pct(t.vs_sma50)}",
+        f"Mouvement quotidien normal ± {fmt_pct(t.daily_move, signed=False)} · sous le plus haut d'un an : {fmt_pct(t.from_high)}",
+    ]
+    if t.volume_ratio is not None:
+        lines.append(f"Volume des 5 dernières séances : ×{fr_number(t.volume_ratio, 1)} la normale")
+    return lines + [f"⚠ {n}" for n in t.notes]
+
+
+def build_event_message(event: dict, days_left: int, trend: Trend, md: MarketData, *, reminder: bool) -> list[dict]:
+    kind, day, symbol = event["kind"], date.fromisoformat(event["day"]), event["symbol"]
+    good, bad = SCENARIOS.get(kind, SCENARIOS["DEADLINE"])
+    when = f"{'au plus tard ' if event['by'] else ''}{fmt_day(day)} ({_when(days_left)})"
+    name = f" · {md.long_name}" if md.long_name else ""
+    cap = f"\nCapitalisation {fmt_money(md.market_cap, md.quote_currency)}" if md.market_cap else ""
+    early = " L'annonce peut sortir à tout moment avant cette date." if event["by"] else ""
+    source = source_label(event["source"] or "")
+    link = f"[{source}]({event['url']})" if event["url"] else source
+    embed = {
+        "title": _trim(f"{'⏰ RAPPEL' if reminder else '📅 À VENIR'} — {symbol}{name}", 256),
+        "description": _trim(f"**{KIND_LABELS.get(kind, kind)}**\n🗓 **{when}**{cap}", 4096),
+        "color": 0x3498DB,
+        "fields": [
+            _field("La nouvelle", [f"**{_trim(event['title'], 200)}**", f"« {_trim(event['quote'], 550)} »" if event["quote"] else "", f"Source : {link}"]),
+            _field("Tendance du titre", _trend_lines(trend, md)),
+            _field("Les deux scénarios", [f"🟢 Hausse si : {good}", f"🔴 Baisse si : {bad}"]),
+            _field("Trader ou éviter ?", [
+                f"Pour éviter : ne pas avoir de position ouverte à cette date.{early}",
+                "Pour trader : petite taille ; un stop ne protège pas d'un saut de prix entre deux séances.",
+            ]),
+        ],
+        "footer": {"text": "Le bot connaît la date et la tendance, pas le résultat · pas un conseil financier"},
+    }  # fmt: skip
+    if event["url"]:
+        embed["url"] = event["url"]
+    return [{"embeds": [_fit_embed(embed)], "allowed_mentions": {"parse": []}}]
+
+
+def build_agenda_message(rows: list[dict], today: date, watchlist: set[str]) -> list[dict]:
+    lines = ["🗓 **Agenda des 14 prochains jours** (⭐ = liste de suivi)"]
+    shown = sorted(rows, key=lambda r: (r["symbol"] not in watchlist, not r["major"], r["day"]))[:15]
+    for r in sorted(shown, key=lambda r: r["day"]):
+        d = date.fromisoformat(r["day"])
+        star = "⭐ " if r["symbol"] in watchlist else ""
+        kind = KIND_LABELS.get(EventKind(r["kind"]).value, r["kind"])
+        lines.append(f"· {'≤ ' if r['by'] else ''}{_DAYS[d.weekday()][:3]}. {d.day} {_MONTHS[d.month - 1]} — {star}**{r['symbol']}** : {kind} — {_trim(r['title'], 70)}")
+    if len(rows) > len(shown):
+        lines.append(f"… et {len(rows) - len(shown)} autres (`catalyst events`)")
+    return [{"content": _trim("\n".join(lines), 2000), "allowed_mentions": {"parse": []}}]

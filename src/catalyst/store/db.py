@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -139,6 +139,29 @@ CREATE TABLE IF NOT EXISTS movers (
     explanation   TEXT,
     alerted       INTEGER NOT NULL DEFAULT 0,
     UNIQUE(day, symbol)
+);
+
+-- Événements à venir (voir events/radar.py) et messages déjà envoyés pour chacun
+CREATE TABLE IF NOT EXISTS events (
+    id      INTEGER PRIMARY KEY,
+    symbol  TEXT NOT NULL,
+    day     TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    by      INTEGER NOT NULL DEFAULT 0,
+    title   TEXT NOT NULL,
+    quote   TEXT,
+    url     TEXT,
+    source  TEXT,
+    major   INTEGER NOT NULL DEFAULT 0,
+    t_seen  TEXT NOT NULL,
+    UNIQUE(symbol, day, kind)
+);
+CREATE TABLE IF NOT EXISTS event_notices (
+    event_id  INTEGER NOT NULL REFERENCES events(id),
+    stage     TEXT NOT NULL,
+    channel   TEXT NOT NULL,
+    at        TEXT NOT NULL,
+    PRIMARY KEY (event_id, stage, channel)
 );
 """
 
@@ -373,6 +396,31 @@ class Database:
         cols = ", ".join(f"{k} = ?" for k in fields)
         self.conn.execute(f"UPDATE outcomes SET {cols} WHERE id = ?", (*fields.values(), outcome_id))
         self.conn.commit()
+
+    # ------------------------------------------------------- événements à venir
+    def insert_event(
+        self, *, symbol: str, day: str, kind: str, by: bool, title: str, quote: str, url: str | None, source: str, major: bool,
+        t_seen: datetime,
+    ) -> int:  # fmt: skip
+        """1 si l'événement est nouveau, 0 si (titre, date, type) est déjà connu."""
+        cur = self.conn.execute(
+            "INSERT OR IGNORE INTO events (symbol, day, kind, by, title, quote, url, source, major, t_seen) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (symbol, day, kind, int(by), title, quote, url, source, int(major), iso(t_seen)),
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    def upcoming_events(self, since: date, until: date | None = None, major_only: bool = False) -> list[sqlite3.Row]:
+        return self.query(
+            "SELECT * FROM events WHERE day >= ? AND day <= ? AND major >= ? ORDER BY day, symbol",
+            (since.isoformat(), until.isoformat() if until else "9999", int(major_only)),
+        )
+
+    def event_stages(self, event_id: int, channel: str) -> set[str]:
+        return {r["stage"] for r in self.query("SELECT stage FROM event_notices WHERE event_id = ? AND channel = ?", (event_id, channel))}
+
+    def mark_event_stage(self, event_id: int, stage: str, channel: str, at: datetime) -> None:
+        self._insert("INSERT OR IGNORE INTO event_notices (event_id, stage, channel, at) VALUES (?,?,?,?)", (event_id, stage, channel, iso(at)))
 
     # ------------------------------------------------------------------ halts
     def mover_seen(self, day: str, symbol: str) -> bool:

@@ -6,11 +6,13 @@ Les secrets (webhook Discord, clés API) ne sont JAMAIS dans les YAML : variable
 from __future__ import annotations
 
 import os
+from datetime import date
 from pathlib import Path
 
 import yaml
 from pydantic import BaseModel, Field
 
+from catalyst.events.extract import EventKind
 from catalyst.models import EventType, Firmness, SourceTier
 
 
@@ -101,6 +103,40 @@ class ScannerConfig(BaseModel):
             "ca": ScannerRegionConfig(min_price=0.10, min_dollar_volume=300_000, min_market_cap=20_000_000),
         }
     )
+
+
+class EventsConfig(BaseModel):
+    """Radar d'événements à venir (voir events/radar.py)."""
+
+    enabled: bool = True
+    check_interval_minutes: float = 15.0
+    extract_horizon_days: int = 120  # dates enregistrées jusqu'à N jours d'avance
+    alert_horizon_days: int = 45  # 1er message dès que l'événement est à N jours ou moins
+    reminder_days: list[int] = Field(default_factory=lambda: [7, 1])
+    max_alerts_per_day: int = 8
+    max_market_cap_usd: float = 10e9  # hors liste de suivi
+    min_dollar_volume_usd: float = 500_000
+    weekly_agenda: bool = True
+    sec_enabled: bool = True
+    sec_interval_hours: float = 6.0
+    sec_lookback_days: int = 60
+
+
+class ManualEvent(BaseModel):
+    symbol: str
+    date: date
+    kind: EventKind
+    title: str
+    details: str = ""
+    url: str | None = None
+    by: bool = False
+
+
+class EventsFile(BaseModel):
+    """config/events.yaml : liste de suivi et dates saisies à la main."""
+
+    watchlist: list[str] = Field(default_factory=list)
+    events: list[ManualEvent] = Field(default_factory=list)
 
 
 class SystemConfig(BaseModel):
@@ -213,6 +249,7 @@ class Settings(BaseModel):
     analyst: AnalystConfig = Field(default_factory=AnalystConfig)
     scanner: ScannerConfig = Field(default_factory=ScannerConfig)
     system: SystemConfig = Field(default_factory=SystemConfig)
+    events: EventsConfig = Field(default_factory=EventsConfig)
 
 
 class MaterialityConfig(BaseModel):
@@ -409,6 +446,7 @@ class AppConfig(BaseModel):
     keywords: KeywordConfig = Field(default_factory=KeywordConfig)
     thresholds: Thresholds = Field(default_factory=Thresholds)
     margins: SectorMargins = Field(default_factory=SectorMargins)
+    events: EventsFile = Field(default_factory=EventsFile)
 
     # --- secrets (environnement uniquement) ---
     @property
@@ -452,4 +490,5 @@ def load_config(config_dir: str | Path = "config") -> AppConfig:
         keywords=KeywordConfig.model_validate(_load_yaml(base / "keywords.yaml")),
         thresholds=Thresholds.model_validate(_load_yaml(base / "thresholds.yaml")),
         margins=SectorMargins.model_validate(_load_yaml(base / "sector_margins.yaml")),
+        events=EventsFile.model_validate(_load_yaml(base / "events.yaml")),
     )

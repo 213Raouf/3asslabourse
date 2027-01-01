@@ -119,6 +119,29 @@ Messages envoyés pour une alerte :
 | 📈 Réaction confirmée | **scanner** : action en forte hausse (≥ 8 %, volume ≥ 2,5× une séance normale, assez de $ échangés) **et** nouvelle lue par le bot (même écartée par le filtre) ou dépôt 8-K à la SEC qui l'explique. Niveau B, profil PROBABLE |
 | ⚠️ Reprise | le bot reprend après ≥ 10 min sans lecture (veille du PC, réseau) : durée du trou |
 
+### 📅 Radar d'événements à venir
+
+Le reste du bot réagit à ce qui vient de sortir ; le radar prévient **avant**. Il cherche dans chaque communiqué les dates
+futures (« executing the agreement no later than January 6, 2027 ») et enregistre contrats à signer, décisions
+réglementaires, votes, audiences et dates limites. Il lit aussi les 8-K de ta liste de suivi.
+
+| Message | Quand |
+|---|---|
+| 📅 À venir | dès la découverte, si la date est à 45 jours ou moins |
+| ⏰ Rappel | à J-7 et J-1 |
+| 🗓 Agenda | dimanche à 18 h HE (ou lundi si le bot était éteint) : les 14 prochains jours |
+
+Chaque alerte donne la phrase source, la **tendance** (5 et 20 séances, moyenne 50 j, volume), les deux scénarios et quoi
+faire pour éviter l'événement. **Le bot connaît la date, pas le résultat.** Liste de suivi et dates à la main (réunion
+locale, article de journal) : `config/events.yaml`.
+
+```bash
+.venv/bin/catalyst events --dry-run
+```
+
+Limites : seules les dates écrites dans un communiqué, un 8-K ou `events.yaml` sont vues. Une réunion municipale annoncée
+seulement dans la presse locale doit être ajoutée à la main.
+
 ### L'analyste IA : 3 agents plutôt qu'une requête
 
 ```
@@ -224,6 +247,7 @@ Précision de l'extraction champ par champ sur le golden set (ajouter `--llm` po
 | Fichier | Contenu |
 |---|---|
 | `config/sources.yaml` | flux RSS, intervalle de poll, flux des halts |
+| `config/events.yaml` | liste de suivi et événements à venir saisis à la main |
 | `config/keywords.yaml` | mots-clés déclencheurs, signaux de dilution, bruit exclu (spam des cabinets d'avocats…) |
 | `config/thresholds.yaml` | **tous** les seuils du moteur quant (rampes, fermeté, priced-in, RVOL, liquidité, niveaux) |
 | `config/sector_margins.yaml` | marges supposées par secteur (hypothèse grossière, affichée dans l'alerte) |
@@ -256,13 +280,14 @@ src/catalyst/
   ingest/               RSS, HTML → texte, mots-clés, déduplication, EDGAR (8-K)
   extract/              regex (deterministic), LLM (llm), validateur, évaluation du golden set
   market/               yfinance, fournisseur statique, taux de change, halts, scanner de marché
+  events/               radar d'événements à venir (dates futures, rappels, agenda)
   quant/                ATR, RVOL, mesures pré-annonce, matérialité, priced-in, score A/B/C
   notify/               Discord (verdict + 4 feux, suivi, pré-alerte halt), prompt Grok, mise en forme française
   analyst/              workflow IA à 3 agents (filtre, chercheur, analyste) ; backends Gemini et Claude ; gateway (limites de débit, retries) ; dossier de données
   outcomes/             suivi des résultats, rapport
   backtest/             rejeu des seuils
   pipeline.py, cli.py   orchestrateur et ligne de commande
-tests/                  196 tests hors-ligne (+ fixtures/golden)
+tests/                  218 tests hors-ligne (+ fixtures/golden)
 examples/               communiqué et données de marché fictifs pour la démo
 ```
 
