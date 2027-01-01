@@ -22,6 +22,7 @@ class FeedConfig(BaseModel):
     enabled: bool = True
     tier: SourceTier = SourceTier.OFFICIAL_WIRE
     fetch_full_text: bool = True
+    poll_seconds: float | None = None  # rythme propre à ce flux ; sinon poll_interval_seconds
     # Empreinte TLS d'un vrai navigateur (curl_cffi) : requis pour les hôtes derrière un filtre anti-bot (Newsfile).
     impersonate: bool = False
 
@@ -93,6 +94,10 @@ class QualityConfig(BaseModel):
     second_source: bool = True  # cherche un dépôt SEC qui confirme (sociétés américaines)
     ai_gate: bool = True  # l'IA peut ensuite écarter une alerte B sans intérêt
     ai_timeout_seconds: float = 420.0
+    # En séance : validation et décision dans un seul appel IA, alerte tout de suite, analyse complète après. Sans réponse à temps,
+    # la validation normale prend le relais.
+    fast_lane: bool = True
+    fast_timeout_seconds: float = 60.0
     live_movers: bool = False  # fortes hausses : dans la liste du soir, pas en direct
     list_size: int = 5
     list_ai: bool = True  # l'IA choisit la liste du soir (un appel par jour)
@@ -198,9 +203,9 @@ class GeminiConfig(BaseModel):
     # Grounding with Google Search : PAYANT seulement (indisponible sur le plan gratuit). À passer à true avec la facturation.
     google_search: bool = False
     models: dict[str, str] = Field(
-        default_factory=lambda: {"triage": "gemini-3.5-flash-lite", "research": "gemini-3.6-flash", "analyst": "gemini-3.6-flash"}
+        default_factory=lambda: {"triage": "gemini-3.5-flash-lite", "research": "gemini-3.6-flash", "analyst": "gemini-3.6-flash", "fast": "gemini-3.6-flash"}
     )
-    thinking: dict[str, str] = Field(default_factory=lambda: {"triage": "low", "research": "low", "analyst": "medium"})
+    thinking: dict[str, str] = Field(default_factory=lambda: {"triage": "low", "research": "low", "analyst": "medium", "fast": "low"})
     timeout_seconds: float = 120.0
 
 
@@ -213,9 +218,9 @@ class AnthropicAnalystConfig(BaseModel):
     web_search: bool = True
     web_search_max_uses: int = 6
     models: dict[str, str] = Field(
-        default_factory=lambda: {"triage": "claude-haiku-5-5", "research": "claude-opus-5-5", "analyst": "claude-opus-5-5"}
+        default_factory=lambda: {"triage": "claude-haiku-5-5", "research": "claude-opus-5-5", "analyst": "claude-opus-5-5", "fast": "claude-sonnet-5-6"}
     )
-    effort: dict[str, str] = Field(default_factory=lambda: {"triage": "low", "research": "medium", "analyst": "high"})
+    effort: dict[str, str] = Field(default_factory=lambda: {"triage": "low", "research": "medium", "analyst": "high", "fast": "low"})
     timeout_seconds: float = 240.0
 
 
@@ -225,9 +230,9 @@ class ClaudeCodeConfig(BaseModel):
     enabled: bool = True
     command: str = "claude"  # ou le chemin complet
     requests_per_minute: float = 0.0
-    max_concurrency: int = 1
-    models: dict[str, str] = Field(default_factory=lambda: {"triage": "haiku", "research": "sonnet", "analyst": "sonnet"})
-    effort: dict[str, str] = Field(default_factory=lambda: {"triage": "low", "research": "low", "analyst": "medium"})
+    max_concurrency: int = 1  # la voie rapide a ses propres places : elle n'attend jamais une analyse en cours
+    models: dict[str, str] = Field(default_factory=lambda: {"triage": "haiku", "research": "sonnet", "analyst": "sonnet", "fast": "sonnet"})
+    effort: dict[str, str] = Field(default_factory=lambda: {"triage": "low", "research": "low", "analyst": "medium", "fast": "low"})
     timeout_seconds: float = 180.0
 
 
@@ -288,7 +293,7 @@ class DemoConfig(BaseModel):
 
     enabled: bool = True
     database_path: str = "data/trades_demo.db"
-    interval_seconds: int = 60
+    interval_seconds: int = 60  # suivi des trades ouverts ; une nouvelle alerte est vue en 1 s
     risk_usd: float = 100.0
     max_position_usd: float = 5000.0
     max_open: int = 10
@@ -296,6 +301,7 @@ class DemoConfig(BaseModel):
     stop_atr: float = 1.5
     reward_ratio: float = 2.0
     max_slippage_pct: float = 1.0
+    max_decision_seconds: float = 180.0  # nouvelle lue en séance : au-delà de ce délai, pas de trade
     after_open_minutes: int = 5
     entry_window_minutes: int = 30
     fill_timeout_minutes: int = 10

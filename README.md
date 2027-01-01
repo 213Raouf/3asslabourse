@@ -199,13 +199,38 @@ rien sur Discord et ne démarre pas sans clés. L'adresse du serveur démo est f
 .venv/bin/catalyst demo report
 ```
 
-- **Entrée** : tout de suite en séance, sinon 5 minutes après l'ouverture suivante. Prix limite, annulé après 10 minutes.
+- **Entrée** : tout de suite en séance, sinon 5 minutes après l'ouverture suivante. Prix limite, annulé après 10 minutes. Trop tard ou prix
+  déjà parti : pas de trade (voir « Vitesse »).
 - **Taille** : même risque pour chaque trade (100 $), 5 000 $ au plus. Ces règles sont fixes, l'IA ne les choisit pas.
 - **Sortie** : stop, objectif, ou fin de la durée prévue par l'agent (séance, lendemain, 5 séances). Stop et objectif restent
   actifs chez Alpaca si le PC s'éteint ; la sortie à la fin de la durée demande que le bot tourne.
 - **Limites** : titres américains seulement (une société canadienne est tradée si elle cite aussi une cotation américaine). Le compte
   fictif ignore les frais et l'effet de l'ordre sur le prix : les vrais résultats seraient un peu moins bons. Il faut au moins 30
   trades fermés avant de conclure quoi que ce soit.
+
+### ⚡ Vitesse : décider avant que le mouvement soit fait
+
+**Voie rapide.** Nouvelle notée A ou B pendant la séance : un seul appel IA relit les faits et décide (acheter, vendre, passer).
+L'alerte part aussitôt, l'analyse complète suit. Les contrôles sont les mêmes que dans la voie normale : source, date, nouveauté,
+société, et une citation du texte pour chaque fait. Sans réponse en 60 s, la voie normale prend le relais. Hors séance, rien ne
+presse : toujours la voie normale.
+
+**Trades démo annulés quand c'est trop tard :**
+
+- la décision arrive plus de 3 minutes après la lecture d'une nouvelle sortie en séance (`demo.max_decision_seconds`) ;
+- le prix a bougé de plus de 1 % depuis celui vu par l'IA (`demo.max_slippage_pct`) ;
+- le titre a déjà fait au moins 2 fois son mouvement quotidien normal depuis la nouvelle, 5 fois pour une approbation FDA
+  (`priced_in` dans `thresholds.yaml`).
+
+**Chronomètre** : temps de chaque étape, trades annulés, et résultats selon la vitesse.
+
+```bash
+.venv/bin/catalyst speed
+```
+
+**Ce qui limite la vitesse.** Mesuré le 1er janvier 2027 : le code prend quelques millisecondes par nouvelle, Yahoo environ 0,5 s et l'IA
+plusieurs secondes (à mesurer sur ton PC). Changer de langage ne ferait donc rien gagner de visible. Le plus gros retard vient des flux
+gratuits, servis depuis un cache d'une minute ou plus : seul un flux de nouvelles en direct peut le réduire.
 
 ### L'analyste IA : 3 agents plutôt qu'une requête
 
@@ -230,7 +255,7 @@ dossier (code, 0 appel IA) ─► ① FILTRE ─► ② CHERCHEUR ─► ③ ANA
 | **Claude** | `ANTHROPIC_API_KEY` | oui | secours ou principal |
 
 **Claude Code sans clé API.** Installer [Claude Code](https://code.claude.com/docs/en/setup), lancer `claude` une fois pour se
-connecter avec le compte du forfait, puis `catalyst ai-check`. Le bot lance alors `claude -p` tout seul, un appel à la fois :
+connecter avec le compte du forfait, puis `catalyst ai-check`. Le bot lance alors `claude -p` tout seul, un appel à la fois (deux de plus au maximum pour la voie rapide) :
 - une `ANTHROPIC_API_KEY` du `.env` n'est jamais transmise à Claude Code (elle passerait avant le forfait et serait facturée) ;
 - Claude n'a aucun outil : il lit le texte envoyé et répond, sans accès aux fichiers, aux commandes ni au web ;
 - limite du forfait atteinte ou connexion expirée : Gemini, puis l'API Claude si leurs clés existent, prennent le relais et le bot

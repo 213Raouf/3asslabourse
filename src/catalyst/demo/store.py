@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS trades (
     note         TEXT,                 -- pourquoi aucun trade, ou dernier incident
     enter_from   TEXT,
     enter_until  TEXT,
+    race_from    TEXT,                 -- nouvelle lue en séance : le délai maximum de décision part d'ici
     attempts     INTEGER NOT NULL DEFAULT 0,
     decided_at   TEXT,
     action       TEXT,
@@ -56,6 +57,8 @@ class TradeStore:
         self.conn = sqlite3.connect(str(path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        if "race_from" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(trades)")}:  # base d'une version antérieure
+            self.conn.execute("ALTER TABLE trades ADD COLUMN race_from TEXT")
 
     def add(self, **fields: Any) -> None:
         """Sans effet si l'alerte est déjà connue."""
@@ -85,16 +88,24 @@ class BotReader:
         self.conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
         self.conn.row_factory = sqlite3.Row
 
-    def alerts_since(self, since: datetime) -> list[sqlite3.Row]:
-        """Alertes de nouvelles réellement envoyées (les essais `catalyst inject` sont exclus)."""
+    def newest(self) -> int:
+        """Numéro de la dernière alerte : assez léger pour être lu chaque seconde."""
+        return self.conn.execute("SELECT MAX(id) FROM alerts WHERE kind = 'catalyst'").fetchone()[0] or 0
+
+    def alerts_since(self, since: datetime, after: int = 0) -> list[sqlite3.Row]:
+        """Alertes de nouvelles réellement envoyées (les essais `catalyst inject` sont exclus), à partir du numéro `after` exclu."""
         return list(self.conn.execute(
             "SELECT a.id, a.t_alert, a.score_id, s.tier, s.data AS score, c.data AS catalyst, c.event_type, sn.data AS snapshot, "
             "n.title, n.summary, n.body, n.source, n.url, n.t_published, n.t_seen "
             "FROM alerts a JOIN scores s ON s.id = a.score_id JOIN catalysts c ON c.id = s.catalyst_id "
             "JOIN snapshots sn ON sn.id = s.snapshot_id JOIN news n ON n.id = a.news_id "
-            "WHERE a.kind = 'catalyst' AND a.delivered = 1 AND a.t_alert >= ? AND COALESCE(n.external_id, '') NOT LIKE 'inject:%' ORDER BY a.id",
-            (iso(since),),
+            "WHERE a.kind = 'catalyst' AND a.delivered = 1 AND a.id > ? AND a.t_alert >= ? AND COALESCE(n.external_id, '') NOT LIKE 'inject:%' ORDER BY a.id",
+            (after, iso(since)),
         ))  # fmt: skip
+
+    def decision(self, score_id: int) -> sqlite3.Row | None:
+        """Décision déjà prise par la voie rapide, avec le cours montré à l'IA."""
+        return self.conn.execute("SELECT data, price, at FROM decisions WHERE score_id = ?", (score_id,)).fetchone()
 
     def outcome(self, score_id: int, horizon: str) -> float | None:
         """Variation du titre après l'alerte, déjà mesurée par le bot (`outcomes`)."""

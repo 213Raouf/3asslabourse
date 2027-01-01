@@ -40,6 +40,7 @@ WINDOW_SECONDS = 60.0
 WINDOW_MARGIN = 1.0  # marge au-delà de la fenêtre de 60 s (les fenêtres du serveur ne sont pas alignées sur les nôtres)
 SERVER_DELAY_PAD = 1.0  # on ajoute 1 s au délai demandé par le serveur
 DAILY_RESET_PAD = timedelta(minutes=2)
+URGENT_SLOTS = 2  # places réservées à la voie rapide, en plus de `max_concurrency`
 
 
 class ErrorKind(StrEnum):
@@ -108,6 +109,7 @@ class Gateway:
         self.retry = retry
         self._clock, self._sleep, self._rng, self._wall = clock, sleep, rng, wall_clock
         self._sem = asyncio.Semaphore(max(1, max_concurrency))
+        self._urgent = asyncio.Semaphore(URGENT_SLOTS)
         self._pace_lock = asyncio.Lock()
         self._stamps: deque[float] = deque()
         self._blocked_until = 0.0
@@ -177,12 +179,12 @@ class Gateway:
         base = self.retry.base_delay_seconds * (2 ** (attempt - 1))
         return min(base, self.retry.max_wait_seconds) * (0.75 + 0.5 * self._rng())  # backoff exponentiel, jitter ±25 %
 
-    async def call(self, fn: Callable[[], Awaitable[T]], *, label: str = "") -> T:
+    async def call(self, fn: Callable[[], Awaitable[T]], *, label: str = "", urgent: bool = False) -> T:
         if not self.available:
             raise GatewayError(self.name, self.disabled_kind, f"fournisseur désactivé ({self.disabled_reason})", permanent=True)
         started = self._clock()
         deadline = started + self.retry.total_deadline_seconds
-        async with self._sem:
+        async with self._urgent if urgent else self._sem:
             attempt = 0
             while True:
                 attempt += 1

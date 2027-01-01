@@ -26,3 +26,6 @@ class StaticProvider:
 
             return MarketData(symbol=symbol, provider=self.name, fetched_at=utcnow(), errors=["unknown symbol"])
         return md.model_copy(deep=True)
+
+    def quote(self, symbol: str) -> float | None:
+        return self.fetch(symbol).last_price

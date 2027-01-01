@@ -36,6 +36,7 @@ async def _run(cfg: AppConfig, bot_database: str, keys: tuple[str, str]) -> None
             trader = DemoTrader(
                 cfg.settings.demo, TradeStore(cfg.settings.demo.database_path), BotReader(bot_database), AlpacaPaperBroker(*keys, http),
                 YFinanceProvider(cfg.settings.market), lambda facts, text: decide(workflow, facts, text),
+                priced_in=cfg.thresholds.priced_in,
             )  # fmt: skip
             log.info("trades démo actifs (compte fictif Alpaca)")
             await trader.run_forever()

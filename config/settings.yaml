@@ -47,6 +47,8 @@ quality:
   second_source: true              # cherche un dépôt SEC qui confirme (sociétés américaines)
   ai_gate: true                    # l'IA peut ensuite écarter une alerte B sans intérêt
   ai_timeout_seconds: 420
+  fast_lane: true                  # en séance : validation et décision en UN appel IA, alerte aussitôt, analyse complète après
+  fast_timeout_seconds: 60         # pas de réponse à temps : validation normale (le trade démo, lui, sera souvent trop tard)
   live_movers: false               # true = fortes hausses envoyées en direct aussi
   list_size: 5                     # titres au maximum dans la liste du soir
   list_ai: true                    # l'IA choisit la liste du soir (1 appel par jour)
@@ -111,17 +113,17 @@ analyst:
   claude_code:                     # Claude Code sur ce PC, connecté au forfait : aucune clé (ignoré s'il n'est pas installé)
     enabled: true
     command: claude                # ou le chemin complet
-    max_concurrency: 1
-    models: {triage: haiku, research: sonnet, analyst: sonnet}   # opus possible, mais use le forfait plus vite
-    effort: {triage: low, research: low, analyst: medium}
+    max_concurrency: 1             # la voie rapide (fast) a 2 places à part : elle n'attend pas une analyse en cours
+    models: {triage: haiku, research: sonnet, analyst: sonnet, fast: sonnet}   # opus possible, mais use le forfait plus vite
+    effort: {triage: low, research: low, analyst: medium, fast: low}   # fast: haiku = plus rapide, jugement moins sûr
     timeout_seconds: 180
   gemini:                          # clé : GEMINI_API_KEY
     enabled: true
     requests_per_minute: 5         # on reste SOUS la limite par minute ; vérifier la vôtre : aistudio.google.com/rate-limit
     max_concurrency: 1
     google_search: false           # Grounding with Google Search = payant (indisponible sur le plan gratuit)
-    models: {triage: gemini-3.5-flash-lite, research: gemini-3.6-flash, analyst: gemini-3.6-flash}   # 3.8-flash : surchargé (503/504) lors du test du 24/11
-    thinking: {triage: low, research: low, analyst: medium}   # minimal | low | medium | high
+    models: {triage: gemini-3.5-flash-lite, research: gemini-3.6-flash, analyst: gemini-3.6-flash, fast: gemini-3.6-flash}   # 3.8-flash : surchargé (503/504) lors du test du 24/11
+    thinking: {triage: low, research: low, analyst: medium, fast: low}   # minimal | low | medium | high
     timeout_seconds: 120
   anthropic:                       # clé : ANTHROPIC_API_KEY
     enabled: true
@@ -129,8 +131,8 @@ analyst:
     max_concurrency: 2
     web_search: true
     web_search_max_uses: 6
-    models: {triage: claude-haiku-5-5, research: claude-opus-5-5, analyst: claude-opus-5-5}
-    effort: {triage: low, research: medium, analyst: high}
+    models: {triage: claude-haiku-5-5, research: claude-opus-5-5, analyst: claude-opus-5-5, fast: claude-sonnet-5-6}
+    effort: {triage: low, research: medium, analyst: high, fast: low}
     timeout_seconds: 240
 
 market:
@@ -175,5 +177,6 @@ demo:
   max_decisions_per_day: 10   # appels à l'IA par jour (comptent dans le forfait Claude Code)
   stop_atr: 1.5               # stop à 1,5 fois la variation quotidienne normale du titre
   reward_ratio: 2             # objectif à 2 fois le risque
-  max_slippage_pct: 1         # prix limite d'entrée : 1 % de plus que le cours au maximum
+  max_slippage_pct: 1         # 1 % de plus que le prix vu par l'IA au maximum ; au-delà, trade annulé
+  max_decision_seconds: 180   # nouvelle lue en séance : trade annulé si la décision arrive plus tard
   after_open_minutes: 5       # nouvelle reçue hors séance : entrée 5 minutes après l'ouverture

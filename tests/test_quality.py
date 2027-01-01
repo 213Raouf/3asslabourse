@@ -10,6 +10,7 @@ import pytest
 
 from catalyst.analyst.agents import Analysis, AnalystWorkflow, WorkflowResult
 from catalyst.analyst.day_picker import DayPicks
+from catalyst.analyst.fast_lane import FastVerdict
 from catalyst.config import AppConfig, load_config
 from catalyst.extract.deterministic import parse
 from catalyst.extract.validate import build_catalyst
@@ -59,6 +60,10 @@ class FakeAnalyst:
         if not self.dates:
             return answer(claims, date={"verdict": "contredit", "citation": "sign the agreement no later than June 20, 2026"})
         return answer(claims, montant={"verdict": "contredit"}) if self.wrong else answer(claims)
+
+    async def fast_check(self, claims, facts, text):  # noqa: ANN001, ANN201
+        facts_read = await self.check_facts(claims, text)
+        return FastVerdict(**facts_read.model_dump(), bruit=self.avis == "IGNORER", action="ACHETER", qualite=80, duree="1_JOUR", raison="r")
 
     async def analyze(self, *_):  # noqa: ANN002, ANN201
         return WorkflowResult(analysis=Analysis.model_validate(ANALYSIS | {"avis": self.avis}))
@@ -213,7 +218,9 @@ async def _alert(pipe, *, title=TITLE, tier=Tier.B, source_tier="OFFICIAL_WIRE")
     (FakeAnalyst(fail=True), 0),  # ni relue ni recoupée : pas en direct
     (None, 0),
 ])  # fmt: skip
-async def test_only_confirmed_news_alerts_live(live, http, analyst, sent):
+@pytest.mark.parametrize("fast", [True, False])
+async def test_only_confirmed_news_alerts_live(live, http, analyst, sent, fast):
+    live.settings.quality.fast_lane = fast
     pipe, db, notifier = pipeline(live, http, [NOW], analyst=analyst)
     await _alert(pipe)
     assert len(notifier.sent) == sent

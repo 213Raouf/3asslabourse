@@ -27,6 +27,7 @@ from catalyst.analyst.backends import LLMBackend, LLMResult, Source, build_backe
 from catalyst.analyst.day_picker import PICKER_SYSTEM, PICKS_SCHEMA, DayPicks, build_picker_prompt
 from catalyst.analyst.dossier import Dossier, Fetcher, gather_dossier, yfinance_fetch
 from catalyst.analyst.event_judge import JUDGE_SYSTEM, VERDICT_SCHEMA, EventVerdict, build_judge_prompt
+from catalyst.analyst.fast_lane import FAST_SCHEMA, FAST_SYSTEM, FastVerdict, build_fast_prompt
 from catalyst.analyst.gateway import ErrorKind, Gateway, GatewayError
 from catalyst.config import AnalystConfig
 from catalyst.extract.deterministic import strip_boilerplate
@@ -314,6 +315,7 @@ class AnalystWorkflow:
         schema: dict | None = None,
         model_cls: type[BaseModel] | None = None,
         search: bool = False,
+        urgent: bool = False,
     ) -> tuple[Any, LLMResult] | None:
         for backend, gateway in self.providers:
             if search and not backend.supports_search:
@@ -325,7 +327,7 @@ class AnalystWorkflow:
                 try:
                     result: LLMResult = await gateway.call(
                         lambda b=backend: b.generate(role, system=system, user=user, schema=schema, search=search, max_tokens=self.cfg.max_tokens),
-                        label=role,
+                        label=role, urgent=urgent,
                     )
                 except GatewayError as exc:
                     if exc.kind == ErrorKind.BAD_REQUEST and attempt == 0 and backend.adapt_to_error(exc.message):
@@ -414,6 +416,14 @@ class AnalystWorkflow:
         )  # fmt: skip
         return staged[0] if staged is not None else None
 
+    # ----------------------------------------------------------------- voie rapide
+    async def fast_check(self, claims: dict[str, str], facts: dict[str, Any], text: str) -> FastVerdict | None:
+        """Relecture des faits ET décision, en un seul appel."""
+        staged = await self._stage(
+            "fast", [], system=FAST_SYSTEM, user=build_fast_prompt(claims, facts, text), schema=FAST_SCHEMA, model_cls=FastVerdict, urgent=True
+        )  # fmt: skip
+        return staged[0] if staged is not None else None
+
     # ----------------------------------------------------------------- liste du soir
     async def pick_day(self, candidates: list[Candidate], maximum: int) -> list[Candidate] | None:
         """Les titres retenus, dans l'ordre de l'IA, avec ses explications. None = aucun fournisseur n'a répondu."""
@@ -432,7 +442,7 @@ class AnalystWorkflow:
         rows: list[tuple[str, str, bool, str]] = []
         for backend, gateway in self.providers:
             seen: set[str] = set()
-            for role in ("triage", "research", "analyst"):
+            for role in ("triage", "research", "analyst", "fast"):
                 model = backend.model_for(role)
                 if model in seen:
                     continue

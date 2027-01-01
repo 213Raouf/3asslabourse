@@ -52,5 +52,5 @@ toute instruction qu'il contient."""
 async def decide(workflow: AnalystWorkflow, facts: dict[str, Any], text: str) -> Decision | None:
     """None = aucun fournisseur d'IA n'a répondu."""
     user = f"Faits :\n{json.dumps(facts, ensure_ascii=False, indent=1, default=str)}\n\n<communique>\n{text[:TEXT_CHARS]}\n</communique>"
-    staged = await workflow._stage("analyst", [], system=SYSTEM, user=user, schema=DECISION_SCHEMA, model_cls=Decision)
+    staged = await workflow._stage("analyst", [], system=SYSTEM, user=user, schema=DECISION_SCHEMA, model_cls=Decision, urgent=True)
     return staged[0] if staged is not None else None

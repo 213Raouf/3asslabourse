@@ -24,6 +24,8 @@ def _http(cfg: AppConfig) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=cfg.sources.request_timeout_seconds,
         headers={"User-Agent": cfg.sources.user_agent},
+        # Connexions gardées ouvertes entre deux lectures (5 s par défaut) : 0,05 s par flux au lieu de 0,3 à 0,5 s
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=50, keepalive_expiry=120),
     )
 
 
@@ -282,6 +284,13 @@ def cmd_report(cfg: AppConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_speed(cfg: AppConfig, args: argparse.Namespace) -> int:
+    from catalyst.outcomes.speed import speed_report
+
+    print(speed_report(Database(args.db or cfg.settings.database_path), cfg.settings.demo.database_path, _since(args.since)))
+    return 0
+
+
 def cmd_audit(cfg: AppConfig, args: argparse.Namespace) -> int:
     """Ce que les cours ont fait après les nouvelles écartées (filtrées, rejetées, notées C)."""
     from datetime import timedelta
@@ -372,6 +381,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--since", help="date ISO (ex. 2026-11-01)")
     p.add_argument("--out", help="écrit le rapport dans un fichier Markdown")
 
+    p = sub.add_parser("speed", help="temps de chaque étape, de la parution à l'ordre, et résultats selon la vitesse")
+    p.add_argument("--since", help="date ISO (ex. 2027-01-04)")
+
     p = sub.add_parser("audit", help="mesure ce qu'ont fait les cours après les nouvelles écartées (filtrées, rejetées, C)")
     p.add_argument("--since", help="date ISO (défaut : 7 derniers jours)")
     p.add_argument("--out", help="écrit l'audit dans un fichier Markdown")
@@ -421,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
         "demo": cmd_demo,
         "track": cmd_track,
         "report": cmd_report,
+        "speed": cmd_speed,
         "audit": cmd_audit,
         "replay": cmd_replay,
         "eval-extract": cmd_eval_extract,

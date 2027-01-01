@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from catalyst.analyst.agents import build_facts
-from catalyst.config import DemoConfig
+from catalyst.config import DemoConfig, PricedInConfig
 from catalyst.demo.agent import Decision
 from catalyst.demo.broker import AlpacaPaperBroker, BrokerError
 from catalyst.demo.store import BotReader, TradeStore
@@ -25,6 +25,7 @@ from catalyst.extract.deterministic import strip_boilerplate
 from catalyst.market.base import MarketDataProvider
 from catalyst.models import Catalyst, MarketData, MarketFeatures, NewsItem, ScoreResult
 from catalyst.quant.atr import wilder_atr
+from catalyst.quant.features import pre_news_daily, reference_price
 from catalyst.timeutil import et_date, is_trading_day, iso, parse_iso, session_close_dt, session_open_dt, session_state, utcnow
 
 log = logging.getLogger(__name__)
@@ -81,6 +82,18 @@ def plan(action: str, price: float, atr: float, cfg: DemoConfig) -> dict[str, fl
     return {"qty": qty, "limit_price": limit, "stop": limit - sign * distance, "target": limit + sign * cfg.reward_ratio * distance}
 
 
+def moved_too_far(
+    action: str, latest: float, seen: float, before_news: float | None, atr: float, *, max_drift_pct: float, max_atr: float
+) -> str | None:
+    """Le mouvement espéré est-il déjà fait ? Seul un mouvement dans le sens du trade compte."""
+    sign = 1 if action == "ACHETER" else -1
+    if sign * (latest / seen - 1) * 100 > max_drift_pct:
+        return "prix parti pendant la décision"
+    if before_news and sign * (latest - before_news) / atr >= max_atr:
+        return "prix déjà trop loin depuis la nouvelle"
+    return None
+
+
 def fills(orders: list[dict]) -> tuple[float, float]:
     """(quantité exécutée, prix moyen)"""
     done = [(float(o.get("filled_qty") or 0), float(o.get("filled_avg_price") or 0)) for o in orders]
@@ -92,8 +105,10 @@ def fills(orders: list[dict]) -> tuple[float, float]:
 class DemoTrader:
     def __init__(
         self, cfg: DemoConfig, store: TradeStore, bot: BotReader, broker: AlpacaPaperBroker, provider: MarketDataProvider, decide: Decide,
-        *, clock: Callable[[], datetime] = utcnow,
+        *, priced_in: PricedInConfig | None = None, clock: Callable[[], datetime] = utcnow,
     ):  # fmt: skip
+        self.priced_in = priced_in or PricedInConfig()
+        self._last_alert = 0
         self.cfg, self.store, self.bot, self.broker, self.provider, self.decide, self.clock = cfg, store, bot, broker, provider, decide, clock
 
     async def run_forever(self) -> None:
@@ -102,12 +117,17 @@ class DemoTrader:
                 await self.tick()
             except Exception:  # le bloc démo ne doit jamais gêner le bot
                 log.exception("trades démo : cycle en échec")
-            await asyncio.sleep(self.cfg.interval_seconds)
+            for _ in range(self.cfg.interval_seconds):  # une nouvelle alerte n'attend pas la fin de l'intervalle
+                await asyncio.sleep(1)
+                if self.bot.newest() > self._last_alert:
+                    break
 
     async def tick(self) -> None:
         self.collect()
-        for step, statuses in ((self._follow_entry, ("ENVOI",)), (self._follow_position, ("OUVERT", "SORTIE")), (self._try_entry, ("ATTENTE",))):
-            for row in self.store.with_status(*statuses):
+        # Entrées d'abord, pendant que la nouvelle est fraîche. Listes lues avant : un ordre tout juste envoyé est suivi au passage suivant.
+        steps = ((self._try_entry, ("ATTENTE",)), (self._follow_entry, ("ENVOI",)), (self._follow_position, ("OUVERT", "SORTIE")))
+        for step, rows in [(step, self.store.with_status(*statuses)) for step, statuses in steps]:
+            for row in rows:
                 try:
                     await step(row)
                 except BrokerError as exc:  # panne passagère : on réessaie au prochain passage
@@ -117,7 +137,8 @@ class DemoTrader:
 
     # ----------------------------------------------------------------- nouvelles alertes
     def collect(self) -> None:
-        for alert in self.bot.alerts_since(self.clock() - LOOKBACK):
+        newest = self.bot.newest()
+        for alert in self.bot.alerts_since(self.clock() - LOOKBACK, self._last_alert):
             cat = Catalyst.model_validate_json(alert["catalyst"])
             symbol = us_symbol(cat)
             start, end = entry_window(parse_iso(alert["t_alert"]), self.cfg)
@@ -126,7 +147,9 @@ class DemoTrader:
                 symbol=symbol or (cat.listing.yahoo_symbol if cat.listing else "?"), event_type=alert["event_type"], t_alert=alert["t_alert"],
                 status="ATTENTE" if symbol else "ECARTE", note=None if symbol else "aucune cotation américaine (Alpaca ne couvre pas le Canada)",
                 enter_from=iso(start), enter_until=iso(end),
+                race_from=alert["t_seen"] if start <= parse_iso(alert["t_alert"]) else None,  # entrée immédiate : la course est lancée
             )  # fmt: skip
+        self._last_alert = newest
 
     # ----------------------------------------------------------------- entrée
     def _drop(self, row: sqlite3.Row, note: str, status: str = "ECARTE") -> None:
@@ -139,7 +162,7 @@ class DemoTrader:
             return
         if now > parse_iso(row["enter_until"]):
             return self._drop(row, row["note"] or "trop tard (bot arrêté ?)")
-        if session_state(now, "US")[0] != "OPEN" or not await self.broker.is_open():
+        if session_state(now, "US")[0] != "OPEN":
             return
         busy = self.store.with_status("ENVOI", "OUVERT", "SORTIE")
         if any(t["symbol"] == row["symbol"] for t in busy):
@@ -149,11 +172,14 @@ class DemoTrader:
         day = iso(session_open_dt(et_date(now)))
         if self.store.query("SELECT COUNT(*) n FROM trades WHERE decided_at >= ?", (day,))[0]["n"] >= self.cfg.max_decisions_per_day:
             return self._drop(row, "limite de décisions du jour atteinte")
-        asset = await self.broker.asset(row["symbol"])
+        yahoo = row["symbol"].replace(".", "-")
+        is_open, asset, md = await asyncio.gather(  # trois questions indépendantes, posées en même temps
+            self.broker.is_open(), self.broker.asset(row["symbol"]), asyncio.to_thread(self.provider.fetch, yahoo)
+        )
+        if not is_open:
+            return
         if not asset or not asset.get("tradable"):
             return self._drop(row, "titre non offert par le courtier démo")
-
-        md = await asyncio.to_thread(self.provider.fetch, row["symbol"].replace(".", "-"))
         atr = wilder_atr([b for b in md.daily_bars() if et_date(b.t) < et_date(now)])
         if not md.last_price or not atr or md.quote_currency not in (None, "USD"):
             self.store.update(row["id"], note="cours ou volatilité indisponible")
@@ -161,22 +187,43 @@ class DemoTrader:
         if md.quote_time is None or now - md.quote_time > timedelta(minutes=self.cfg.max_quote_age_minutes):
             # Titre suspendu ou sans échange : on attend la reprise, un jour au plus
             if now - parse_iso(row["enter_from"]) < timedelta(days=1):
-                self.store.update(row["id"], note="titre suspendu ou sans échange", enter_until=iso(now + timedelta(days=1)))
+                self.store.update(row["id"], note="titre suspendu ou sans échange", enter_until=iso(now + timedelta(days=1)), race_from=None)
             else:
                 self._drop(row, "titre suspendu ou sans échange")
             return
 
-        decision = await self._ask(row, md)
-        if decision is None:
-            return
-        decided = {"decided_at": iso(now), "action": decision.action, "quality": decision.qualite, "duration": decision.duree, "reason": decision.raison}
+        if self._too_slow(row):
+            return self._drop(row, "décision trop lente")
+
+        alert = self.bot.alerts_since(parse_iso(row["t_alert"]), int(row["alert_key"].split(":")[0]) - 1)[0]
+        cat = Catalyst.model_validate_json(alert["catalyst"])
+        ready = self.bot.decision(row["score_id"]) if cat.listing and cat.listing.symbol.upper() == row["symbol"] else None
+        if ready is not None and row["race_from"] and ready["price"]:  # voie rapide : déjà décidé, sur ce titre et il y a un instant
+            decision, seen_price, latest, decided_at = Decision.model_validate_json(ready["data"]), ready["price"], md.last_price, ready["at"]
+        else:
+            decision = await self._ask(row, md, alert, cat)
+            if decision is None:
+                return
+            seen_price, decided_at = md.last_price, iso(self.clock())
+            latest = await asyncio.to_thread(self.provider.quote, yahoo) or md.last_price  # le cours a bougé pendant la réflexion
+        decided = {"decided_at": decided_at, "action": decision.action, "quality": decision.qualite, "duration": decision.duree, "reason": decision.raison}
         self.store.update(row["id"], **decided)
         if decision.action == "PASSER":
             return self._drop(row, "l'agent a passé", "PASSE")
         if decision.action == "VENDRE" and not (asset.get("shortable") and asset.get("easy_to_borrow")):
             return self._drop(row, "vente à découvert impossible sur ce titre")
-        latest = await asyncio.to_thread(self.provider.fetch, row["symbol"].replace(".", "-"))  # l'IA a pu prendre quelques minutes
-        sized = plan(decision.action, latest.last_price or md.last_price, atr, self.cfg)
+        if self._too_slow(row):
+            return self._drop(row, "décision trop lente")
+        news_at = parse_iso(alert["t_published"]) or parse_iso(alert["t_seen"])
+        before, _, _ = reference_price(md.intraday_bars(), pre_news_daily(md.daily_bars(), news_at), news_at)
+        why = moved_too_far(
+            decision.action, latest, seen_price, before, atr, max_drift_pct=self.cfg.max_slippage_pct,
+            max_atr=self.priced_in.priced_in_atr_for(cat.event_type),
+        )  # fmt: skip
+        if why:
+            return self._drop(row, why)
+        # Jamais plus cher que le prix vu par l'IA + 1 % (l'inverse à la vente)
+        sized = plan(decision.action, (min if decision.action == "ACHETER" else max)(latest, seen_price), atr, self.cfg)
         if sized is None:
             return self._drop(row, "une seule action dépasse la taille maximale")
         client_id = f"catalyst-{uuid.uuid4().hex}"
@@ -191,10 +238,11 @@ class DemoTrader:
                 raise  # peut-être reçu quand même : vérifié au prochain passage
             self._drop(row, str(exc), "REFUSE")
 
-    async def _ask(self, row: sqlite3.Row, md: MarketData) -> Decision | None:
-        alert_id = int(row["alert_key"].split(":")[0])
-        alert = next(a for a in self.bot.alerts_since(parse_iso(row["t_alert"])) if a["id"] == alert_id)
-        cat = Catalyst.model_validate_json(alert["catalyst"])
+    def _too_slow(self, row: sqlite3.Row) -> bool:
+        """Nouvelle lue en séance seulement : hors séance ou pendant une suspension, rien ne presse."""
+        return bool(row["race_from"]) and self.clock() - parse_iso(row["race_from"]) > timedelta(seconds=self.cfg.max_decision_seconds)
+
+    async def _ask(self, row: sqlite3.Row, md: MarketData, alert: sqlite3.Row, cat: Catalyst) -> Decision | None:
         feat = MarketFeatures.model_validate_json(alert["snapshot"])
         news = NewsItem(
             source=alert["source"], title=alert["title"], summary=alert["summary"] or "", body=alert["body"] or "", url=alert["url"],
