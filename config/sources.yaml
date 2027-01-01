@@ -4,15 +4,22 @@
 
 # 30 s (au lieu de 45) : PR Newswire et GlobeNewswire ne gardent que 20 communiqués ; le 24/11 à 8 h 02 et 9 h 02, PR Newswire
 # en avait publié plus de 20 entre deux lectures (les autres sont perdus). Les flux thématiques ci-dessous servent de filet.
+# Les trois fils généraux sont lus toutes les 10 s (poll_seconds) : sans nouveauté, ils répondent « rien de neuf » en 0,05 s. Aller
+# plus vite ne sert à rien : ils mettent eux-mêmes leurs flux gratuits en cache 1 minute ou plus.
 poll_interval_seconds: 30
 request_timeout_seconds: 15
 # Ignore l'historique des flux : seules les nouvelles des dernières 36 h sont analysées (0 = tout).
 max_item_age_hours: 36
 user_agent: "catalyst-radar/0.1 (prototype de recherche)"
 
+# Titres Benzinga en direct, avec les clés Alpaca du compte démo (.env). Un média, pas l'annonce officielle : ils n'alertent pas.
+# Le bot relit aussitôt les fils officiels, et `catalyst speed` mesure l'avance de Benzinga sur eux.
+benzinga_stream: true
+
 feeds:
   # Cision Canada (CNW) — principal fil pour TSX / TSXV. Les avis de halt CIRO y passent aussi.
   - name: cnw_en
+    poll_seconds: 10
     url: https://www.newswire.ca/rss/news-releases-list.rss
     enabled: true
     tier: OFFICIAL_WIRE
@@ -23,11 +30,13 @@ feeds:
     tier: OFFICIAL_WIRE
   # GlobeNewswire — sociétés cotées (US + Canada)
   - name: globenewswire_public
+    poll_seconds: 10
     url: https://www.globenewswire.com/RssFeed/orgclass/1/feedTitle/GlobeNewswire%20-%20News%20about%20Public%20Companies
     enabled: true
     tier: OFFICIAL_WIRE
   # PR Newswire — US
   - name: prnewswire
+    poll_seconds: 10
     url: https://www.prnewswire.com/rss/news-releases-list.rss
     enabled: true
     tier: OFFICIAL_WIRE

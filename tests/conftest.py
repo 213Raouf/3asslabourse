@@ -20,7 +20,10 @@ PRIORITY = ["TSX", "TSXV", "NASDAQ", "NYSE", "NYSE_AMERICAN", "CSE", "CBOE_CA", 
 
 @pytest.fixture
 def cfg() -> AppConfig:
-    return load_config(REPO / "config")
+    """Réglages réels, sans le tri de qualité : ces tests vérifient chaque message. Le tri a les siens (test_quality.py)."""
+    c = load_config(REPO / "config")
+    c.settings.quality.enabled = False
+    return c
 
 
 def news(title: str, body: str = "", *, source: str = "test", published: datetime | None = PUB, **kw) -> NewsItem:

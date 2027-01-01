@@ -56,6 +56,7 @@ class FeedPoller:
         self._etag: dict[str, str] = {}
         self._modified: dict[str, str] = {}
         self._browser = None  # AsyncSession curl_cffi, créée à la demande
+        self._content: dict[str, int] = {}  # empreinte du dernier contenu : un flux identique n'est pas relu
         self.last_error: dict[str, str] = {}
 
     async def _get(self, feed: FeedConfig, headers: dict[str, str]):  # noqa: ANN202
@@ -90,6 +91,7 @@ class FeedPoller:
         try:
             resp = await self._get(feed, headers)
             if resp.status_code == 304:
+                self.last_error.pop(feed.name, None)
                 return []
         except Exception as exc:  # httpx.HTTPError, curl_cffi RequestsError, ValueError (anti-bot)
             self.last_error[feed.name] = repr(exc)
@@ -100,7 +102,12 @@ class FeedPoller:
             self._etag[feed.name] = etag
         if modified := resp.headers.get("Last-Modified"):
             self._modified[feed.name] = modified
-        return parse_feed(feed, resp.content, utcnow())
+        digest = hash(resp.content)
+        if self._content.get(feed.name) == digest:  # ex. TheNewswire : 600 ko sans cache, 0,3 s de lecture pour rien
+            return []
+        items = parse_feed(feed, resp.content, utcnow())
+        self._content[feed.name] = digest
+        return items
 
 
 async def fetch_full_text(client: httpx.AsyncClient, url: str) -> str:

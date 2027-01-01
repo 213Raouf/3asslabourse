@@ -16,6 +16,7 @@ dependencies = [
   "pyyaml>=6.0",
   "rapidfuzz>=3.6",
   "yfinance>=0.2.40",
+  "websockets>=14",  # flux Benzinga en direct
 ]
 
 [project.optional-dependencies]

@@ -12,6 +12,7 @@ from catalyst.models import MarketData
 from catalyst.notify.discord import _field, _fit_embed, _trim
 from catalyst.notify.format import fmt_money, fmt_pct, fmt_price, fr_number, source_label
 from catalyst.quant.trend import Trend
+from catalyst.verify import Verification
 
 KIND_LABELS = {
     "CONTRACT": "Contrat ou subvention à signer / attribuer",
@@ -79,7 +80,7 @@ def _history_lines(h: ContractHistory, trend: Trend) -> list[str]:
 
 def build_event_message(
     event: dict, days_left: int, trend: Trend, md: MarketData, *, reminder: bool, history: ContractHistory | None = None,
-    ai: EventVerdict | None = None,
+    ai: EventVerdict | None = None, check: Verification | None = None,
 ) -> list[dict]:
     kind, day, symbol = event["kind"], date.fromisoformat(event["day"]), event["symbol"]
     good, bad = SCENARIOS.get(kind, SCENARIOS["DEADLINE"])
@@ -102,7 +103,7 @@ def build_event_message(
     link = (f"[{label}]({event['url']})" if event["url"] else label) + (f"\n{warning}" if warning else "")
     embed = {
         "title": _trim(f"{'⏰ RAPPEL' if reminder else '📅 À VENIR'} — {symbol}{name}", 256),
-        "description": _trim(f"**{KIND_LABELS.get(kind, kind)}**\n🗓 **{when}**{cap}", 4096),
+        "description": _trim(f"**{KIND_LABELS.get(kind, kind)}**\n🗓 **{when}**{cap}" + (f"\n{check.line()}" if check else ""), 4096),
         "color": 0x3498DB,
         "fields": [
             _field("La nouvelle", [f"**{_trim(event['title'], 200)}**", f"« {_trim(event['quote'], 550)} »" if event["quote"] else "", f"Source : {link}"]),

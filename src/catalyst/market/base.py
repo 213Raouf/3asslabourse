@@ -13,3 +13,7 @@ class MarketDataProvider(Protocol):
     def fetch(self, symbol: str) -> MarketData:
         """Appel bloquant : le pipeline l'exécute dans un thread (asyncio.to_thread)."""
         ...
+
+    def quote(self, symbol: str) -> float | None:
+        """Dernier cours seulement, en un seul appel : pour recontrôler le prix juste avant un ordre."""
+        ...

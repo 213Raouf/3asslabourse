@@ -78,6 +78,30 @@ Copie `.env.example` en `.env` et renseigne au minimum `DISCORD_WEBHOOK_URL`
 .venv/bin/catalyst run
 ```
 
+## Seules les informations validées alertent
+
+Chaque nouvelle de niveau A ou B (société d'au moins 50 M$, 1 M$ échangé par jour) est contrôlée avant d'être montrée (`verify.py`) :
+
+| Contrôle | Comment | Si ça échoue |
+|---|---|---|
+| Source officielle | fil de presse officiel ou dépôt réglementaire | rejetée |
+| Récente | date de publication connue, 24 h au plus | rejetée |
+| Jamais annoncée | même titre, ou même type et même montant, depuis 90 jours dans la base ; même titre dans Google Actualités | rejetée |
+| Bonne société | nom du communiqué comparé à la fiche boursière | rejetée, ou à confirmer si le nom n'a pas pu être comparé |
+| Faits du texte | l'IA recopie la phrase qui prouve chaque fait (société, type, montant, signature) ; le code vérifie que la phrase existe et contient le montant | contredit : rejetée ; non prouvé : à confirmer |
+| Deuxième source | dépôt SEC avec le même titre ou le même montant (sociétés américaines) | signalé, pas bloquant : la SEC laisse 4 jours ouvrables |
+
+- **✅ Confirmée** (tous les contrôles passent, et l'IA ou un dépôt SEC confirme) : alerte en direct. Elle dit si une deuxième source existe.
+- **🟡 À confirmer** : jamais en direct, seulement dans le message du soir, avec ce qui manque.
+- **Rejetée** : jamais montrée, gardée dans la base avec la raison.
+
+Si l'IA est en panne ou absente, seules les nouvelles retrouvées dans un dépôt SEC partent en direct. Un événement à venir contredit par
+son document est écarté ; s'il n'a pas pu être relu, il part avec la mention « À confirmer ».
+
+Le message du soir « 📌 À analyser » (16 h 15 HE, en semaine) donne 5 titres au plus, classés, avec pourquoi, quoi vérifier et les liens.
+
+Limite : un communiqué officiel prouve que la société l'affirme, pas que c'est vrai. Réglages : section `quality` de `config/settings.yaml`.
+
 ## Lire une alerte
 
 Chaque alerte commence par un **verdict en une ligne** (🟢 À REGARDER MAINTENANT · 🟠 À SURVEILLER) puis
@@ -114,10 +138,10 @@ Messages envoyés pour une alerte :
 | 1. Alerte | verdict, 4 feux, catalyseur, taille de la nouvelle, prix, plan paper trading |
 | 2. Prompt Grok | vérification sociale sur X (appui long › Copier sur mobile) |
 | 3. **Analyse IA** (1 à 3 min) | un workflow de 3 agents (voir ci-dessous) explique : **le signe, comment l'interpréter, comment ce type de cas est géré par les traders, les pièges, ce qui invaliderait la lecture**. Son avis est affiché à côté du niveau du bot, **il ne le modifie jamais** (le score reste déterministe et rejouable) |
-| 🔁 Suivi | alerte reçue hors séance : nouveau message 6 min après l'ouverture ; alerte pendant un halt : 5 min après la reprise (même en après-marché) |
+| 🔁 Suivi | seulement si le niveau change ou si le titre baisse ; alerte reçue hors séance : nouveau message 6 min après l'ouverture ; alerte pendant un halt : 5 min après la reprise (même en après-marché) |
 | ⏸ Pré-alerte halt | halt US « nouvelle en attente » (T1, T2, T12, H10) **ou halt CIRO (Canada)** sur une société < 300 M$ : souvent quelques minutes **avant** le communiqué |
-| 📈 Réaction confirmée | **scanner** : action en forte hausse (≥ 8 %, volume ≥ 2,5× une séance normale, assez de $ échangés) **et** nouvelle lue par le bot (même écartée par le filtre) ou dépôt 8-K à la SEC qui l'explique. Niveau B, profil PROBABLE |
-| ⚠️ Reprise | le bot reprend après ≥ 10 min sans lecture (veille du PC, réseau) : durée du trou |
+| 📈 Réaction confirmée | **scanner** : action en forte hausse (≥ 8 %, volume ≥ 2,5× une séance normale, assez de $ échangés) **et** nouvelle lue par le bot (même écartée par le filtre) ou dépôt 8-K à la SEC qui l'explique. Dans la liste du soir (en direct avec `quality.live_movers: true`) |
+| ⚠️ Reprise | bot arrêté ≥ 10 min (veille du PC, réseau) : indiqué dans le message du soir |
 
 ### 📅 Radar d'événements à venir
 
@@ -157,6 +181,61 @@ Limites : les dépôts canadiens (SEDAR+) ne sont pas
 lus, seulement les communiqués. Une réunion annoncée seulement dans un journal local s'ajoute à la main dans
 `config/events.yaml`.
 
+### 🧪 Trades démo : les nouvelles valent-elles le coup ?
+
+Un agent IA lit chaque nouvelle **alertée** et décide d'acheter, de vendre à découvert ou de passer, avec une note de qualité
+sur 100. L'ordre part sur un compte **fictif** [Alpaca](https://docs.alpaca.markets/us/docs/paper-trading), avec un stop et un objectif.
+
+Le bloc (`src/catalyst/demo/`) est séparé : il lit la base du bot en lecture seule, écrit dans `data/trades_demo.db`, n'envoie
+rien sur Discord et ne démarre pas sans clés. L'adresse du serveur démo est fixée dans le code : aucun ordre réel n'est possible.
+
+1. Créer un compte « Paper Only » chez Alpaca (un courriel suffit) et générer les clés API du compte démo.
+2. Les mettre dans `.env` : `ALPACA_PAPER_KEY` et `ALPACA_PAPER_SECRET`.
+3. Vérifier, puis relancer le bot :
+
+```bash
+.venv/bin/catalyst demo check
+.venv/bin/catalyst run
+.venv/bin/catalyst demo report
+```
+
+- **Entrée** : tout de suite en séance, sinon 5 minutes après l'ouverture suivante. Prix limite, annulé après 10 minutes. Trop tard ou prix
+  déjà parti : pas de trade (voir « Vitesse »).
+- **Taille** : même risque pour chaque trade (100 $), 5 000 $ au plus. Ces règles sont fixes, l'IA ne les choisit pas.
+- **Sortie** : stop, objectif, ou fin de la durée prévue par l'agent (séance, lendemain, 5 séances). Stop et objectif restent
+  actifs chez Alpaca si le PC s'éteint ; la sortie à la fin de la durée demande que le bot tourne.
+- **Limites** : titres américains seulement (une société canadienne est tradée si elle cite aussi une cotation américaine). Le compte
+  fictif ignore les frais et l'effet de l'ordre sur le prix : les vrais résultats seraient un peu moins bons. Il faut au moins 30
+  trades fermés avant de conclure quoi que ce soit.
+
+### ⚡ Vitesse : décider avant que le mouvement soit fait
+
+**Voie rapide.** Nouvelle notée A ou B pendant la séance : un seul appel IA relit les faits et décide (acheter, vendre, passer).
+L'alerte part aussitôt, l'analyse complète suit. Les contrôles sont les mêmes que dans la voie normale : source, date, nouveauté,
+société, et une citation du texte pour chaque fait. Sans réponse en 60 s, la voie normale prend le relais. Hors séance, rien ne
+presse : toujours la voie normale.
+
+**Trades démo annulés quand c'est trop tard :**
+
+- la décision arrive plus de 3 minutes après la lecture d'une nouvelle sortie en séance (`demo.max_decision_seconds`) ;
+- le prix a bougé de plus de 1 % depuis celui vu par l'IA (`demo.max_slippage_pct`) ;
+- le titre a déjà fait au moins 2 fois son mouvement quotidien normal depuis la nouvelle, 5 fois pour une approbation FDA
+  (`priced_in` dans `thresholds.yaml`).
+
+**Chronomètre** : temps de chaque étape, trades annulés, et résultats selon la vitesse.
+
+```bash
+.venv/bin/catalyst speed
+```
+
+**Benzinga en direct.** Avec les clés Alpaca du compte démo, le bot reçoit aussi les titres de Benzinga à la seconde où Alpaca les
+envoie (`benzinga_stream` dans `sources.yaml`). C'est un média, pas l'annonce officielle : un titre Benzinga n'alerte pas et ne se trade pas.
+Il fait relire aussitôt les fils officiels, et `catalyst speed` mesure son avance sur eux.
+
+**Ce qui limite la vitesse.** Mesuré le 1er janvier 2027 : le code prend quelques millisecondes par nouvelle, Yahoo environ 0,5 s et l'IA
+plusieurs secondes (à mesurer sur ton PC). Changer de langage ne ferait donc rien gagner de visible. Le plus gros retard vient des flux
+gratuits, servis depuis un cache d'une minute ou plus : seul un flux de nouvelles en direct peut le réduire.
+
 ### L'analyste IA : 3 agents plutôt qu'une requête
 
 ```
@@ -180,7 +259,7 @@ dossier (code, 0 appel IA) ─► ① FILTRE ─► ② CHERCHEUR ─► ③ ANA
 | **Claude** | `ANTHROPIC_API_KEY` | oui | secours ou principal |
 
 **Claude Code sans clé API.** Installer [Claude Code](https://code.claude.com/docs/en/setup), lancer `claude` une fois pour se
-connecter avec le compte du forfait, puis `catalyst ai-check`. Le bot lance alors `claude -p` tout seul, un appel à la fois :
+connecter avec le compte du forfait, puis `catalyst ai-check`. Le bot lance alors `claude -p` tout seul, un appel à la fois (deux de plus au maximum pour la voie rapide) :
 - une `ANTHROPIC_API_KEY` du `.env` n'est jamais transmise à Claude Code (elle passerait avant le forfait et serait facturée) ;
 - Claude n'a aucun outil : il lit le texte envoyé et répond, sans accès aux fichiers, aux commandes ni au web ;
 - limite du forfait atteinte ou connexion expirée : Gemini, puis l'API Claude si leurs clés existent, prennent le relais et le bot
@@ -229,7 +308,7 @@ automatique ne mesure que les nouvelles notées, l'audit mesure aussi le reste a
 type de nouvelle. Une famille qui monte souvent alors qu'on l'écarte à chaque fois = trou à corriger ; une famille où
 les hausses sont rares et compensées par les baisses = rejet justifié. À relancer chaque semaine.
 
-Chaque jour de semaine à 16 h 15 HE, `run` envoie aussi un **bilan** sur Discord : nouvelles lues, niveaux, profils,
+Chaque jour de semaine à 16 h 15 HE, `run` envoie la liste « À analyser » et l'état du bot. Avec `quality.enabled: false`, il envoie plutôt un **bilan** détaillé : nouvelles lues, niveaux, profils,
 alertes, ce qui a empêché le niveau B, la plage horaire réellement couverte, les **pauses** du bot (veille du PC), les
 **flux saturés** (communiqués perdus entre deux lectures), les **jours fériés / séances écourtées** (US ≠ Canada) et le
 résultat du **scanner** (fortes hausses avec et sans nouvelle). Pas de bilan un jour de semaine = le bot ne tournait pas
@@ -307,10 +386,11 @@ src/catalyst/
   quant/                ATR, RVOL, mesures pré-annonce, matérialité, priced-in, score A/B/C
   notify/               Discord (verdict + 4 feux, suivi, pré-alerte halt), prompt Grok, mise en forme française
   analyst/              workflow IA à 3 agents (filtre, chercheur, analyste) ; backends Claude Code, Gemini et Claude ; gateway (limites de débit, retries) ; dossier de données
+  demo/                 trades démo sur compte fictif (agent, courtier Alpaca paper, rapport)
   outcomes/             suivi des résultats, rapport
   backtest/             rejeu des seuils
   pipeline.py, cli.py   orchestrateur et ligne de commande
-tests/                  254 tests hors-ligne (+ fixtures/golden)
+tests/                  276 tests hors-ligne (+ fixtures/golden)
 examples/               communiqué et données de marché fictifs pour la démo
 ```
 

@@ -18,19 +18,26 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Any, Literal
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
 from catalyst.analyst.backends import LLMBackend, LLMResult, Source, build_backend, extract_json
+from catalyst.analyst.day_picker import PICKER_SYSTEM, PICKS_SCHEMA, DayPicks, build_picker_prompt
 from catalyst.analyst.dossier import Dossier, Fetcher, gather_dossier, yfinance_fetch
 from catalyst.analyst.event_judge import JUDGE_SYSTEM, VERDICT_SCHEMA, EventVerdict, build_judge_prompt
+from catalyst.analyst.fast_lane import FAST_SCHEMA, FAST_SYSTEM, FastVerdict, build_fast_prompt
 from catalyst.analyst.gateway import ErrorKind, Gateway, GatewayError
 from catalyst.config import AnalystConfig
 from catalyst.extract.deterministic import strip_boilerplate
 from catalyst.models import FLAG_LABELS_FR, Catalyst, MarketFeatures, NewsItem, ScoreResult, Tier
 from catalyst.store.db import Database
 from catalyst.timeutil import iso, utcnow
+from catalyst.verify import FACTS_SCHEMA, FACTS_SYSTEM, FactCheck, build_facts_prompt
+
+if TYPE_CHECKING:
+    from catalyst.outcomes.shortlist import Candidate
 
 log = logging.getLogger(__name__)
 
@@ -308,6 +315,7 @@ class AnalystWorkflow:
         schema: dict | None = None,
         model_cls: type[BaseModel] | None = None,
         search: bool = False,
+        urgent: bool = False,
     ) -> tuple[Any, LLMResult] | None:
         for backend, gateway in self.providers:
             if search and not backend.supports_search:
@@ -319,7 +327,7 @@ class AnalystWorkflow:
                 try:
                     result: LLMResult = await gateway.call(
                         lambda b=backend: b.generate(role, system=system, user=user, schema=schema, search=search, max_tokens=self.cfg.max_tokens),
-                        label=role,
+                        label=role, urgent=urgent,
                     )
                 except GatewayError as exc:
                     if exc.kind == ErrorKind.BAD_REQUEST and attempt == 0 and backend.adapt_to_error(exc.message):
@@ -401,13 +409,40 @@ class AnalystWorkflow:
         )  # fmt: skip
         return staged[0] if staged is not None else None
 
+    # ----------------------------------------------------------------- relecture des faits
+    async def check_facts(self, claims: dict[str, str], text: str) -> FactCheck | None:
+        staged = await self._stage(
+            "analyst", [], system=FACTS_SYSTEM, user=build_facts_prompt(claims, text), schema=FACTS_SCHEMA, model_cls=FactCheck
+        )  # fmt: skip
+        return staged[0] if staged is not None else None
+
+    # ----------------------------------------------------------------- voie rapide
+    async def fast_check(self, claims: dict[str, str], facts: dict[str, Any], text: str) -> FastVerdict | None:
+        """Relecture des faits ET décision, en un seul appel."""
+        staged = await self._stage(
+            "fast", [], system=FAST_SYSTEM, user=build_fast_prompt(claims, facts, text), schema=FAST_SCHEMA, model_cls=FastVerdict, urgent=True
+        )  # fmt: skip
+        return staged[0] if staged is not None else None
+
+    # ----------------------------------------------------------------- liste du soir
+    async def pick_day(self, candidates: list[Candidate], maximum: int) -> list[Candidate] | None:
+        """Les titres retenus, dans l'ordre de l'IA, avec ses explications. None = aucun fournisseur n'a répondu."""
+        staged = await self._stage(
+            "analyst", [], system=PICKER_SYSTEM, user=build_picker_prompt(candidates, maximum), schema=PICKS_SCHEMA, model_cls=DayPicks
+        )  # fmt: skip
+        if staged is None:
+            return None
+        left = {c.symbol: c for c in candidates}
+        picks = [(left.pop(p.ticker, None), p) for p in staged[0].choix]  # ticker inventé ou répété : ignoré
+        return [replace(c, why=[p.pourquoi], check=p.a_verifier) for c, p in picks if c is not None][:maximum]
+
     # ----------------------------------------------------------------- test de connexion minimal
     async def self_test(self) -> list[tuple[str, str, bool, str]]:
         """Un appel minimal par (fournisseur, modèle) : vérifie clé, nom du modèle, niveau de réflexion et sortie JSON."""
         rows: list[tuple[str, str, bool, str]] = []
         for backend, gateway in self.providers:
             seen: set[str] = set()
-            for role in ("triage", "research", "analyst"):
+            for role in ("triage", "research", "analyst", "fast"):
                 model = backend.model_for(role)
                 if model in seen:
                     continue

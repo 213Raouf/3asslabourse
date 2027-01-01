@@ -22,6 +22,7 @@ class FeedConfig(BaseModel):
     enabled: bool = True
     tier: SourceTier = SourceTier.OFFICIAL_WIRE
     fetch_full_text: bool = True
+    poll_seconds: float | None = None  # rythme propre à ce flux ; sinon poll_interval_seconds
     # Empreinte TLS d'un vrai navigateur (curl_cffi) : requis pour les hôtes derrière un filtre anti-bot (Newsfile).
     impersonate: bool = False
 
@@ -39,6 +40,7 @@ class SourcesConfig(BaseModel):
     max_item_age_hours: float = 0.0
     feeds: list[FeedConfig] = Field(default_factory=list)
     halts: HaltsConfig = Field(default_factory=HaltsConfig)
+    benzinga_stream: bool = True  # flux en direct d'Alpaca : seulement si ses clés sont dans .env (voir ingest/stream.py)
 
 
 class KeywordConfig(BaseModel):
@@ -78,6 +80,29 @@ class NotifierConfig(BaseModel):
     ca_halt_max_mcap_usd: float = 300e6
     # Le bot reprend après une longue pause (veille du PC, réseau coupé) : message Discord avec la durée du trou.
     gap_notice_minutes: float = 10.0
+
+
+class QualityConfig(BaseModel):
+    """Seules les informations validées alertent : voir verify.py et quant/quality.py. `enabled: false` = ancien comportement (tout est envoyé)."""
+
+    enabled: bool = True
+    min_market_cap_usd: float = 50e6
+    min_dollar_volume_usd: float = 1e6  # échangés par jour
+    # Validation (voir verify.py) : source officielle, nouvelle récente et jamais annoncée, bonne société, chiffres du texte
+    max_news_age_hours: float = 24.0
+    recycled_days: int = 90  # même annonce déjà vue depuis N jours : écartée
+    ai_fact_check: bool = True  # l'IA retrouve chaque fait dans le texte ; le code contrôle ses citations
+    second_source: bool = True  # cherche un dépôt SEC qui confirme (sociétés américaines)
+    ai_gate: bool = True  # l'IA peut ensuite écarter une alerte B sans intérêt
+    ai_timeout_seconds: float = 420.0
+    # En séance : validation et décision dans un seul appel IA, alerte tout de suite, analyse complète après. Sans réponse à temps,
+    # la validation normale prend le relais.
+    fast_lane: bool = True
+    fast_timeout_seconds: float = 60.0
+    live_movers: bool = False  # fortes hausses : dans la liste du soir, pas en direct
+    list_size: int = 5
+    list_ai: bool = True  # l'IA choisit la liste du soir (un appel par jour)
+    min_priority: float = 40.0  # sur 100
 
 
 class ScannerRegionConfig(BaseModel):
@@ -179,9 +204,9 @@ class GeminiConfig(BaseModel):
     # Grounding with Google Search : PAYANT seulement (indisponible sur le plan gratuit). À passer à true avec la facturation.
     google_search: bool = False
     models: dict[str, str] = Field(
-        default_factory=lambda: {"triage": "gemini-3.5-flash-lite", "research": "gemini-3.6-flash", "analyst": "gemini-3.6-flash"}
+        default_factory=lambda: {"triage": "gemini-3.5-flash-lite", "research": "gemini-3.6-flash", "analyst": "gemini-3.6-flash", "fast": "gemini-3.6-flash"}
     )
-    thinking: dict[str, str] = Field(default_factory=lambda: {"triage": "low", "research": "low", "analyst": "medium"})
+    thinking: dict[str, str] = Field(default_factory=lambda: {"triage": "low", "research": "low", "analyst": "medium", "fast": "low"})
     timeout_seconds: float = 120.0
 
 
@@ -194,9 +219,9 @@ class AnthropicAnalystConfig(BaseModel):
     web_search: bool = True
     web_search_max_uses: int = 6
     models: dict[str, str] = Field(
-        default_factory=lambda: {"triage": "claude-haiku-5-5", "research": "claude-opus-5-5", "analyst": "claude-opus-5-5"}
+        default_factory=lambda: {"triage": "claude-haiku-5-5", "research": "claude-opus-5-5", "analyst": "claude-opus-5-5", "fast": "claude-sonnet-5-6"}
     )
-    effort: dict[str, str] = Field(default_factory=lambda: {"triage": "low", "research": "medium", "analyst": "high"})
+    effort: dict[str, str] = Field(default_factory=lambda: {"triage": "low", "research": "medium", "analyst": "high", "fast": "low"})
     timeout_seconds: float = 240.0
 
 
@@ -206,9 +231,9 @@ class ClaudeCodeConfig(BaseModel):
     enabled: bool = True
     command: str = "claude"  # ou le chemin complet
     requests_per_minute: float = 0.0
-    max_concurrency: int = 1
-    models: dict[str, str] = Field(default_factory=lambda: {"triage": "haiku", "research": "sonnet", "analyst": "sonnet"})
-    effort: dict[str, str] = Field(default_factory=lambda: {"triage": "low", "research": "low", "analyst": "medium"})
+    max_concurrency: int = 1  # la voie rapide a ses propres places : elle n'attend jamais une analyse en cours
+    models: dict[str, str] = Field(default_factory=lambda: {"triage": "haiku", "research": "sonnet", "analyst": "sonnet", "fast": "sonnet"})
+    effort: dict[str, str] = Field(default_factory=lambda: {"triage": "low", "research": "low", "analyst": "medium", "fast": "low"})
     timeout_seconds: float = 180.0
 
 
@@ -264,10 +289,32 @@ class PaperConfig(BaseModel):
     risk_budget_usd: float = 100.0
 
 
+class DemoConfig(BaseModel):
+    """Trades démo (argent fictif). Inactif sans clés ALPACA_PAPER_KEY / ALPACA_PAPER_SECRET."""
+
+    enabled: bool = True
+    database_path: str = "data/trades_demo.db"
+    interval_seconds: int = 60  # suivi des trades ouverts ; une nouvelle alerte est vue en 1 s
+    risk_usd: float = 100.0
+    max_position_usd: float = 5000.0
+    max_open: int = 10
+    max_decisions_per_day: int = 10
+    stop_atr: float = 1.5
+    reward_ratio: float = 2.0
+    max_slippage_pct: float = 1.0
+    max_decision_seconds: float = 180.0  # nouvelle lue en séance : au-delà de ce délai, pas de trade
+    after_open_minutes: int = 5
+    entry_window_minutes: int = 30
+    fill_timeout_minutes: int = 10
+    before_close_minutes: int = 10
+    max_quote_age_minutes: int = 15
+
+
 class Settings(BaseModel):
     database_path: str = "data/catalyst.db"
     extractor: ExtractorConfig = Field(default_factory=ExtractorConfig)
     notifier: NotifierConfig = Field(default_factory=NotifierConfig)
+    quality: QualityConfig = Field(default_factory=QualityConfig)
     market: MarketConfig = Field(default_factory=MarketConfig)
     fx: FxConfig = Field(default_factory=FxConfig)
     listing: ListingConfig = Field(default_factory=ListingConfig)
@@ -277,6 +324,7 @@ class Settings(BaseModel):
     scanner: ScannerConfig = Field(default_factory=ScannerConfig)
     system: SystemConfig = Field(default_factory=SystemConfig)
     events: EventsConfig = Field(default_factory=EventsConfig)
+    demo: DemoConfig = Field(default_factory=DemoConfig)
 
 
 class MaterialityConfig(BaseModel):
@@ -479,6 +527,11 @@ class AppConfig(BaseModel):
     @property
     def discord_webhook_url(self) -> str | None:
         return os.environ.get("DISCORD_WEBHOOK_URL") or None
+
+    @property
+    def alpaca_paper_keys(self) -> tuple[str, str] | None:
+        key, secret = os.environ.get("ALPACA_PAPER_KEY"), os.environ.get("ALPACA_PAPER_SECRET")
+        return (key, secret) if key and secret else None
 
     @property
     def ollama_base_url(self) -> str:

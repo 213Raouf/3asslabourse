@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS catalysts (
     created_at     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_catalysts_news ON catalysts(news_id);
+CREATE INDEX IF NOT EXISTS idx_catalysts_symbol ON catalysts(symbol);
 
 CREATE TABLE IF NOT EXISTS snapshots (
     id           INTEGER PRIMARY KEY,
@@ -76,6 +77,7 @@ CREATE TABLE IF NOT EXISTS scores (
     created_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_scores_tier ON scores(tier);
+CREATE INDEX IF NOT EXISTS idx_scores_catalyst ON scores(catalyst_id);
 
 CREATE TABLE IF NOT EXISTS alerts (
     id               INTEGER PRIMARY KEY,
@@ -89,6 +91,35 @@ CREATE TABLE IF NOT EXISTS alerts (
     delivered        INTEGER NOT NULL DEFAULT 0,
     error            TEXT,
     payload          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_kind ON alerts(kind, t_alert);
+CREATE INDEX IF NOT EXISTS idx_alerts_news ON alerts(news_id);
+
+-- Chronomètre : heure de fin de chaque étape (voir outcomes/speed.py)
+CREATE TABLE IF NOT EXISTS timings (
+    news_id  INTEGER NOT NULL REFERENCES news(id),
+    stage    TEXT NOT NULL,       -- NOTEE | VALIDEE | VALIDEE_RAPIDE | ALERTEE
+    at       TEXT NOT NULL,
+    PRIMARY KEY (news_id, stage)
+);
+
+-- Titres Benzinga reçus en direct : à part, car ce ne sont pas des annonces officielles
+CREATE TABLE IF NOT EXISTS headlines (
+    id          INTEGER NOT NULL,   -- numéro Benzinga
+    symbol      TEXT NOT NULL,      -- une ligne par société citée
+    title       TEXT NOT NULL,
+    url         TEXT,
+    created_at  TEXT NOT NULL,
+    t_seen      TEXT NOT NULL,
+    PRIMARY KEY (symbol, id)
+);
+
+-- Voie rapide : décision prise dans le même appel IA que la validation, reprise telle quelle par le trade démo
+CREATE TABLE IF NOT EXISTS decisions (
+    score_id  INTEGER PRIMARY KEY REFERENCES scores(id),
+    data      TEXT NOT NULL,
+    price     REAL,               -- cours montré à l'IA
+    at        TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS outcomes (
@@ -160,6 +191,8 @@ CREATE TABLE IF NOT EXISTS events (
     t_seen  TEXT NOT NULL,
     UNIQUE(symbol, day, kind)
 );
+-- Validation de chaque information montrée (voir verify.py) ; item = news:ID ou event:ID
+CREATE TABLE IF NOT EXISTS verifications (item TEXT PRIMARY KEY, data TEXT NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS event_docs (url TEXT PRIMARY KEY);  -- dépôts SEC déjà lus
 CREATE TABLE IF NOT EXISTS event_notices (
     event_id  INTEGER NOT NULL REFERENCES events(id),
@@ -181,6 +214,8 @@ class Database:
         self.conn.execute("PRAGMA foreign_keys = ON")
         if self.path != ":memory:":
             self.conn.execute("PRAGMA journal_mode = WAL")
+            # Plus d'attente du disque à chaque écriture. Coupure de courant : les dernières secondes se perdent, la base reste saine.
+            self.conn.execute("PRAGMA synchronous = NORMAL")
         self.conn.executescript(SCHEMA)
         known = {r["name"] for r in self.conn.execute("PRAGMA table_info(events)")}
         for column in ("context", "ai"):  # base créée par une version antérieure du radar
@@ -229,12 +264,15 @@ class Database:
         ).fetchone()
         return int(row["id"]) if row else None
 
-    def recent_titles(self, since: datetime, limit: int = 5000) -> list[tuple[int, str]]:
+    def titles_after(self, news_id: int, since: datetime) -> list[tuple[int, str]]:
         rows = self.conn.execute(
-            "SELECT id, title FROM news WHERE t_seen >= ? AND status != 'DUPLICATE' ORDER BY id DESC LIMIT ?",
-            (iso(since), limit),
-        ).fetchall()
+            "SELECT id, title FROM news WHERE id > ? AND t_seen >= ? AND status != 'DUPLICATE' ORDER BY id", (news_id, iso(since))
+        )
         return [(int(r["id"]), r["title"]) for r in rows]
+
+    def first_news_id_since(self, since: datetime) -> int | None:
+        row = self.conn.execute("SELECT id FROM news WHERE t_seen >= ? ORDER BY t_seen LIMIT 1", (iso(since),)).fetchone()
+        return int(row["id"]) if row else None
 
     def insert_news(
         self,
@@ -379,6 +417,23 @@ class Database:
             ),
         )
 
+    def mark_time(self, news_id: int | None, stage: str, at: datetime) -> None:
+        """Première fois seulement : un suivi ne réécrit pas le chronomètre de l'alerte."""
+        if news_id is not None:
+            self._insert("INSERT OR IGNORE INTO timings (news_id, stage, at) VALUES (?,?,?)", (news_id, stage, iso(at)))
+
+    def insert_headline(self, headline_id: int, symbols: list[str], title: str, url: str | None, created_at: str, t_seen: datetime) -> bool:
+        """Faux si le titre est déjà connu (Benzinga renvoie un article à chaque modification : la première heure compte)."""
+        cur = self.conn.executemany(
+            "INSERT OR IGNORE INTO headlines (id, symbol, title, url, created_at, t_seen) VALUES (?,?,?,?,?,?)",
+            [(headline_id, symbol.upper(), title, url, created_at, iso(t_seen)) for symbol in symbols],
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def save_decision(self, score_id: int, data: str, price: float | None, at: datetime) -> None:
+        self._insert("INSERT OR REPLACE INTO decisions (score_id, data, price, at) VALUES (?,?,?,?)", (score_id, data, price, iso(at)))
+
     # --------------------------------------------------------------- outcomes
     def insert_outcome_targets(
         self,
@@ -404,6 +459,10 @@ class Database:
     def update_outcome(self, outcome_id: int, **fields: Any) -> None:
         cols = ", ".join(f"{k} = ?" for k in fields)
         self.conn.execute(f"UPDATE outcomes SET {cols} WHERE id = ?", (*fields.values(), outcome_id))
+        self.conn.commit()
+
+    def save_verification(self, item: str, data: str, at: datetime) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO verifications (item, data, at) VALUES (?,?,?)", (item, data, iso(at)))
         self.conn.commit()
 
     # ------------------------------------------------------- événements à venir

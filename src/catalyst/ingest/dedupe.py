@@ -9,12 +9,12 @@ from datetime import datetime, timedelta
 
 import re
 
-from rapidfuzz import fuzz
+from rapidfuzz import fuzz, process
 
 from catalyst.models import NewsItem
 from catalyst.store.db import Database
 from catalyst.textutil import fold, normalize_title, title_hash
-from catalyst.timeutil import parse_iso
+from catalyst.timeutil import iso, parse_iso
 
 _FR_WORDS = re.compile(r"\b(?:de|des|du|la|le|les|et|une|un|pour|sur|avec|dans|au|aux|annonce|presente|resultats|trimestre|obtient|decroche|acquiert)\b")
 _EN_WORDS = re.compile(r"\b(?:the|of|and|for|with|to|in|on|announces|reports|results|quarter|receives|wins|acquires|closes)\b")
@@ -37,6 +37,20 @@ class Deduplicator:
         self.window = timedelta(hours=window_hours)
         # ratio simple (pas token_set) : « XYZ annonce ses résultats » ≠ « ABC annonce ses résultats »
         self.threshold = similarity_threshold
+        # Titres de la fenêtre, déjà normalisés : les recalculer tous à chaque nouvelle prenait 56 ms pour 4 000 titres
+        self._titles: dict[int, str] = {}
+        self._last_id = 0
+
+    def _refresh_titles(self, since: datetime) -> None:
+        """Ajoute seulement les nouvelles enregistrées depuis le dernier appel, retire celles sorties de la fenêtre."""
+        for news_id, title in self.db.titles_after(self._last_id, since):
+            self._last_id = news_id
+            self._titles[news_id] = normalize_title(title)
+        oldest = self.db.first_news_id_since(since)
+        for news_id in list(self._titles):  # rangés par id : on s'arrête au premier encore dans la fenêtre
+            if oldest is not None and news_id >= oldest:
+                break
+            del self._titles[news_id]
 
     def already_seen(self, item: NewsItem) -> bool:
         """Même élément revu au poll suivant du même flux : on l'ignore silencieusement."""
@@ -54,9 +68,13 @@ class Deduplicator:
         normalized = normalize_title(item.title)
         if len(normalized) < 20:  # titres trop courts : risque de faux doublons
             return None
-        for news_id, other_title in self.db.recent_titles(since):
-            if fuzz.ratio(normalized, normalize_title(other_title)) >= self.threshold:
+        self._refresh_titles(since)
+        while found := process.extractOne(normalized, self._titles, scorer=fuzz.ratio, score_cutoff=self.threshold):
+            news_id = found[2]
+            row = self.db.get_news(news_id)
+            if row is not None and row["status"] != "DUPLICATE" and row["t_seen"] >= iso(since):
                 return news_id
+            del self._titles[news_id]  # reconnue comme doublon après coup
         return None
 
     def find_translation(self, item: NewsItem, yahoo_symbol: str, window_minutes: float = 20.0) -> int | None:

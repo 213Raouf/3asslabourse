@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from catalyst.config import MarketConfig
@@ -29,17 +30,12 @@ def _num(value) -> float | None:  # noqa: ANN001
 
 
 def frame_to_rows(df) -> list[tuple[datetime, float, float, float, float, float]]:  # noqa: ANN001
-    rows = []
     if df is None or getattr(df, "empty", True):
-        return rows
-    for ts, row in df.iterrows():
-        o, h, l, c, v = (_num(row.get(k)) for k in ("Open", "High", "Low", "Close", "Volume"))  # noqa: E741
-        if None in (o, h, l, c):
-            continue
-        t = ts.to_pydatetime()
-        t = t.replace(tzinfo=UTC) if t.tzinfo is None else t.astimezone(UTC)
-        rows.append((t, o, h, l, c, v or 0.0))
-    return rows
+        return []
+    # Par colonnes : `iterrows` crée un objet par ligne (0,1 s pour 5 jours de barres 1 min)
+    times = [t.replace(tzinfo=UTC) if t.tzinfo is None else t.astimezone(UTC) for t in df.index.to_pydatetime()]
+    columns = [[_num(v) for v in df[k].tolist()] if k in df else [None] * len(times) for k in ("Open", "High", "Low", "Close", "Volume")]
+    return [(t, o, h, lo, c, v or 0.0) for t, o, h, lo, c, v in zip(times, *columns) if None not in (o, h, lo, c)]
 
 
 def _history_with_retry(ticker, attempts: int = 3, pause: float = 1.5, **kwargs):  # noqa: ANN001, ANN202
@@ -73,72 +69,57 @@ class YFinanceProvider:
         md = MarketData(
             symbol=symbol, provider=self.name, fetched_at=utcnow(), delay_minutes=self.cfg.delay_for(symbol)
         )
-        ticker = yf.Ticker(symbol)
-        try:
-            md.daily = frame_to_rows(
-                _history_with_retry(
-                    ticker, period=self.daily_period, interval="1d", auto_adjust=False, actions=False
-                )
-            )
-        except Exception as exc:  # yfinance lève des exceptions très variées
-            md.errors.append(f"daily: {exc!r}")
-        try:
-            # Titres illiquides (juniors TSXV/CSE) : aucune barre 1 min sur 5 jours est normal. Si le cours
-            # journalier est là, un seul essai suffit (inutile de réessayer 3 fois pour rien).
-            md.intraday = frame_to_rows(
-                _history_with_retry(
-                    ticker,
-                    attempts=1 if md.daily else 3,
-                    period=self.intraday_period,
-                    interval="1m",
-                    auto_adjust=False,
-                    actions=False,
-                    # Pré-marché (4 h – 9 h 30) et après-marché (16 h – 20 h) inclus : sinon le bot est aveugle
-                    # aux nouvelles publiées hors séance (COGT à 9 h 27, AMGN / MG après 16 h).
-                    prepost=True,
-                )
-            )
-        except Exception as exc:
-            md.errors.append(f"intraday: {exc!r}")
-
-        try:
-            fast = ticker.fast_info
-        except Exception as exc:
-            fast = None
-            md.errors.append(f"fast_info: {exc!r}")
-
-        def fast_get(key: str):  # noqa: ANN202 — chaque champ peut échouer séparément (appel réseau)
-            if fast is None:
-                return None
+        # Trois lectures indépendantes en même temps (un objet Ticker chacune) : l'attente est celle de la plus lente, pas la somme.
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            daily = pool.submit(lambda: frame_to_rows(_history_with_retry(
+                yf.Ticker(symbol), period=self.daily_period, interval="1d", auto_adjust=False, actions=False,
+            )))  # fmt: skip
+            # Pré-marché (4 h – 9 h 30) et après-marché (16 h – 20 h) inclus : sinon le bot est aveugle aux nouvelles publiées
+            # hors séance (COGT à 9 h 27, AMGN / MG après 16 h). Un seul essai : titres illiquides (juniors TSXV/CSE) sans
+            # aucune barre 1 min sur 5 jours = normal ; nouvel essai plus bas si le cours journalier manque aussi.
+            minutes = dict(period=self.intraday_period, interval="1m", auto_adjust=False, actions=False, prepost=True)
+            intraday = pool.submit(lambda: frame_to_rows(_history_with_retry(yf.Ticker(symbol), attempts=1, **minutes)))
+            profile = pool.submit(lambda: yf.Ticker(symbol).info or {})
+            info: dict = {}
+            for name, future in (("daily", daily), ("intraday", intraday), ("info", profile)):
+                try:
+                    value = future.result()
+                except Exception as exc:  # yfinance lève des exceptions très variées
+                    md.errors.append(f"{name}: {exc!r}")
+                    continue
+                if name == "info":
+                    info = value
+                else:
+                    setattr(md, name, value)
+        if not md.daily and not md.intraday:
             try:
-                return fast.get(key)
+                md.intraday = frame_to_rows(_history_with_retry(yf.Ticker(symbol), attempts=2, **minutes))
             except Exception as exc:
-                md.errors.append(f"fast_info[{key}]: {exc!r}")
+                md.errors.append(f"intraday: {exc!r}")
+
+        fast = yf.Ticker(symbol)
+
+        def get(key: str, fast_key: str):  # noqa: ANN202 — `fast_info` refait ses propres appels : seulement pour un champ manquant
+            if (value := info.get(key)) is not None:
+                return value
+            try:
+                return fast.fast_info.get(fast_key)
+            except Exception as exc:
+                md.errors.append(f"fast_info[{fast_key}]: {exc!r}")
                 return None
 
-        md.last_price = _num(fast_get("lastPrice"))
-        md.prev_close = _num(fast_get("previousClose"))
-        md.market_cap = _num(fast_get("marketCap"))
-        md.quote_currency = fast_get("currency")
-        md.shares_outstanding = _num(fast_get("shares"))
-        md.day_volume = _num(fast_get("lastVolume"))
-
-        try:
-            info = ticker.info or {}
-        except Exception as exc:
-            info = {}
-            md.errors.append(f"info: {exc!r}")
+        md.last_price = _num(get("regularMarketPrice", "lastPrice"))
+        md.prev_close = _num(get("regularMarketPreviousClose", "previousClose"))
+        md.market_cap = _num(get("marketCap", "marketCap"))
+        md.quote_currency = get("currency", "currency")
+        md.shares_outstanding = _num(get("sharesOutstanding", "shares"))
+        md.day_volume = _num(get("regularMarketVolume", "lastVolume"))
         md.long_name = info.get("longName")
         md.short_name = info.get("shortName")
         md.sector = info.get("sector")
         md.industry = info.get("industry")
         md.revenue_ttm = _num(info.get("totalRevenue"))
         md.financial_currency = info.get("financialCurrency")
-        md.quote_currency = md.quote_currency or info.get("currency")
-        md.market_cap = md.market_cap or _num(info.get("marketCap"))
-        md.last_price = md.last_price or _num(info.get("regularMarketPrice"))
-        md.prev_close = md.prev_close or _num(info.get("regularMarketPreviousClose"))
-        md.shares_outstanding = md.shares_outstanding or _num(info.get("sharesOutstanding"))
         if (ts := info.get("regularMarketTime")) is not None:
             try:
                 md.quote_time = datetime.fromtimestamp(int(ts), tz=UTC)
@@ -154,6 +135,17 @@ class YFinanceProvider:
         if md.errors:
             log.info("yfinance %s : %s", symbol, "; ".join(md.errors))
         return md
+
+    def quote(self, symbol: str) -> float | None:
+        import yfinance as yf
+
+        try:
+            ticker = yf.Ticker(symbol)
+            ticker.history(period="1d", interval="1m")
+            return _num((ticker.history_metadata or {}).get("regularMarketPrice"))
+        except Exception as exc:
+            log.info("cours %s indisponible : %r", symbol, exc)
+            return None
 
 
 _CA_SUFFIX_RANK = {".V": 0, ".TO": 1, ".CN": 2, ".NE": 3}
